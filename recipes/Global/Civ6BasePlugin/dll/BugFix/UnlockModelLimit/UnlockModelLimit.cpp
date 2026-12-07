@@ -503,13 +503,24 @@ static void EncodeAndApplyIBVBPatch(uint64_t addr, uint64_t target, int kind,
     size_t size = code.codeSize();
     std::vector<uint8_t> nb((uint8_t*)func, (uint8_t*)func + size);
     rt.release(func);
-    // 长度必须与原指令严格相等。不等 = 编码形态与原指令不一致（最典型：寄存器传错、
-    // 少了 REX 前缀）。这种"能编出来但语义不同"的错误必须显式暴露，
-    // 不能靠 NOP 填充掩盖——填充会把「编错了」伪装成「编对了」。
-    if (nb.size() != origLen) {
-        g_api->Log("[IBVBPatch] ★长度不等 %zu != %zu @0x%llX (kind=%d) —— 编码形态可疑，已跳过",
+    // 编码**长于**原指令才是错：会吃掉下一条指令的首字节，指令流整体错位。
+    // 编码**短于**原指令则是正常的——目标形态（mov reg, imm32 / mov r32,[idx*8+disp32]）
+    // 本就比原指令（多半是带 REX 的 8 字节形式）紧凑，用 NOP 补到 origLen 即可，
+    // 这与 EncodeAndApplySPIPatch 同一口径。
+    //
+    // 【曾经的错误】要求严格等长、拒绝填充，结果 8 字节的
+    //   mov edx, dword_142BAA8A8[r12+rcx*8]
+    // 被 7 字节编码判成"可疑"直接跳过 —— 读路径没重定向，写路径已指向新数组，
+    // 读写分裂，渲染全错。
+    if (nb.size() > origLen) {
+        g_api->Log("[IBVBPatch] ★编码 %zu > 原指令 %zu @0x%llX (kind=%d) —— 会越界，已跳过",
             nb.size(), origLen, (unsigned long long)addr, kind);
         return;
+    }
+    // encLen 是"我们写入的那条指令"的长度，回读验证要对它（origLen 含尾部 NOP）。
+    const size_t encLen = nb.size();
+    while (nb.size() < origLen) {
+        nb.push_back(0x90);
     }
 
     if (!PatchBytes(addr, nb)) {
@@ -519,8 +530,8 @@ static void EncodeAndApplyIBVBPatch(uint64_t addr, uint64_t target, int kind,
 
     size_t vLen = 0;
     const char* afterText = "<unknown>";
-    // 回读校验：写入后的指令长度必须仍等于 origLen（否则越写/欠写）。
-    const bool ok = DecodeInsn(addr, &vLen, &afterText) && vLen == origLen;
+    // 回读校验：比对 encLen（不含尾部 NOP），DecodeInsn 只解第一条指令。
+    const bool ok = DecodeInsn(addr, &vLen, &afterText) && vLen == encLen;
     g_api->Log("[IBVBPatch] kind=%d 0x%llX -> 0x%llX ok=%d",
         kind, (unsigned long long)addr, (unsigned long long)target, ok ? 1 : 0);
     g_api->Log("[IBVBPatch]    before: %s", beforeText ? beforeText : "<unknown>");
