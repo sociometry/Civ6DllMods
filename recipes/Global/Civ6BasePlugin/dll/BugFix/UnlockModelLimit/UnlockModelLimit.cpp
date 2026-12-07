@@ -196,9 +196,13 @@ static bool EncodeAndApplySPIPatch(uint64_t addr, uint64_t target, bool isLea,
     uint8_t orig[16];
     memcpy(orig, (void*)addr, 16);
 
-    // 原始指令长度（Zydis 解码第一条指令；默认 7）
-    size_t origLen = 7;
-    DecodeInsn(addr, &origLen, nullptr);
+    // 原始指令长度：必须实测。解码失败即放弃该站点——保留默认值会让后续
+    // 「按 origLen 写补丁」的每一步都落在错误的字节数上。
+    size_t origLen = 0;
+    if (!DecodeInsn(addr, &origLen, nullptr) || origLen == 0) {
+        g_api->Log("[SPIPatch] decode failed @ 0x%llX", (unsigned long long)addr);
+        return false;
+    }
     g_api->Log("[SPIPatch] orig len @ 0x%llX: %zu", (unsigned long long)addr, origLen);
 
     // Sanity check：补丁点当前必须是指定形式。REX 前缀放宽识别：
@@ -257,7 +261,8 @@ static bool EncodeAndApplySPIPatch(uint64_t addr, uint64_t target, bool isLea,
             nb.size(), origLen, (unsigned long long)addr);
         return false;
     }
-    // NOP 填充覆盖原指令（避免指令流错位）
+    // 补丁比原指令短时用 NOP 填满，保证指令流不错位（这是合法的：目标形态本就比原指令小）。
+    // 注意这与 IBVBPatch 不同——那里要求严格等长，因为编码形态必须与原指令一致。
     while (nb.size() < origLen) {
         nb.push_back(0x90);
     }
@@ -272,11 +277,11 @@ static bool EncodeAndApplySPIPatch(uint64_t addr, uint64_t target, bool isLea,
     const char* vMnemonic = nullptr;
     bool ok = false;
     if (DecodeInsn(addr, &vLen, &vMnemonic)) {
-        ok = (vLen == 7) && vMnemonic &&
+        ok = (vLen == origLen) && vMnemonic &&
             (strcmp(vMnemonic, "mov") == 0 || strcmp(vMnemonic, "lea") == 0);
         if (ok) {
-            uint8_t b[7];
-            memcpy(b, (void*)addr, 7);
+            uint8_t b[7] = {};
+            memcpy(b, (void*)addr, origLen < sizeof(b) ? origLen : sizeof(b));
             if (isLea) {
                 // mov r64, imm32：REX.W + C7 /0
                 ok = ((b[0] & 0xF8) == 0x48) && (b[1] == 0xC7) && ((b[2] & 0xC0) == 0xC0);
@@ -449,11 +454,14 @@ static void ApplySPIRedirectPatches() {
 static void EncodeAndApplyIBVBPatch(uint64_t addr, uint64_t target, int kind,
     asmjit::x86::Gp reg, asmjit::x86::Gp idx, int shift, bool is64) {
     using namespace asmjit;
-    const size_t origLen = (kind == 0) ? 7 : 8;
-
+    // 原指令长度必须实测：硬编码 7/8 会在编码形态变化时（寄存器编号需要 REX 等）
+    // 写出长度不符的补丁——少了留残片、多了吃掉下一条指令首字节，指令流整体错位。
     const char* beforeText = "<unknown>";
-    size_t beforeLen = 0;
-    DecodeInsn(addr, &beforeLen, &beforeText);
+    size_t origLen = 0;
+    if (!DecodeInsn(addr, &origLen, &beforeText) || origLen == 0) {
+        g_api->Log("[IBVBPatch] decode failed at 0x%llX (kind=%d)", (unsigned long long)addr, kind);
+        return;
+    }
 
     if (kind == 3) {
         // lea idx*2^shift + disp32（绝对，无 base）：只改写 disp32
@@ -511,9 +519,13 @@ static void EncodeAndApplyIBVBPatch(uint64_t addr, uint64_t target, int kind,
     size_t size = code.codeSize();
     std::vector<uint8_t> nb((uint8_t*)func, (uint8_t*)func + size);
     rt.release(func);
-    // NOP 填充：低编号寄存器的 32 位 mov 只编 7 字节（无 REX）。
-    while (nb.size() < origLen) {
-        nb.push_back(0x90);
+    // 长度必须与原指令严格相等。不等 = 编码形态与原指令不一致（最典型：寄存器传错、
+    // 少了 REX 前缀）。这种"能编出来但语义不同"的错误必须显式暴露，
+    // 不能靠 NOP 填充掩盖——填充会把「编错了」伪装成「编对了」。
+    if (nb.size() != origLen) {
+        g_api->Log("[IBVBPatch] ★长度不等 %zu != %zu @0x%llX (kind=%d) —— 编码形态可疑，已跳过",
+            nb.size(), origLen, (unsigned long long)addr, kind);
+        return;
     }
 
     if (!PatchBytes(addr, nb)) {
@@ -523,8 +535,8 @@ static void EncodeAndApplyIBVBPatch(uint64_t addr, uint64_t target, int kind,
 
     size_t vLen = 0;
     const char* afterText = "<unknown>";
-    // 32 位 mov 编成 7 字节并 NOP 填充；64 位正好 8 字节
-    bool ok = DecodeInsn(addr, &vLen, &afterText) && (vLen == 7 || vLen == 8);
+    // 回读校验：写入后的指令长度必须仍等于 origLen（否则越写/欠写）。
+    const bool ok = DecodeInsn(addr, &vLen, &afterText) && vLen == origLen;
     g_api->Log("[IBVBPatch] kind=%d 0x%llX -> 0x%llX ok=%d",
         kind, (unsigned long long)addr, (unsigned long long)target, ok ? 1 : 0);
     g_api->Log("[IBVBPatch]    before: %s", beforeText ? beforeText : "<unknown>");

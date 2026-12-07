@@ -126,8 +126,9 @@ bool Emit(asmjit::x86::Assembler& a, asmjit::Error e, int line) {
 //   rax = ms_pkParameters（原指令要用的，但之后不再被读，可覆盖）
 //
 // 我们只需要把 r8d 换成真实上限，然后跳回 call Utilities::Range。
-// 栈对齐：MinHook 跳到 detour 时 rsp%16 == 8（call 压了返回地址），
-// 要让 call GetMaxDamage 前 rsp%16 == 0，压栈总量须为 8 的奇数倍。
+// 栈对齐：hook 点位于 SetDamage+0x27，此处已执行过 push rdi + sub rsp,40h，
+// 且 MinHook 用 jmp（不压返回地址）进入 detour，所以 detour 入口 rsp%16 == 0。
+// 详见下方 BuildDetour 内的逐条说明。
 size_t BuildDetour(uint8_t* out, size_t cap, void* resumeAddr) {
 	using namespace asmjit;
 
@@ -138,20 +139,30 @@ size_t BuildDetour(uint8_t* out, size_t cap, void* resumeAddr) {
 
 	// 保存会被 GetMaxDamage 破坏、而跳回点仍需要的寄存器。
 	// r8 不保存 —— 它的旧值（全局上限）本来就是我们要替换掉的，跳回点也只用新值。
+	//
+	// 栈对齐（实测 SetDamage 序言，不是推测）：
+	//   0x3A5320  mov [rsp+arg_8], rbx
+	//   0x3A532A  push rdi                    ; rsp%16: 8 -> 0
+	//   0x3A532B  sub rsp, 40h                ; 0x40 ≡ 0 (mod 16) -> rsp%16 仍为 0
+	//   0x3A5347  mov r8d,[rax+1E8h]          ; ← hook 点，此处 rsp%16 == 0
+	// MinHook 用 jmp（不压返回地址）跳到本 detour，所以**进入时 rsp%16 == 0**，
+	// 不是"call 压了返回地址"的 8。6 次 push = 48 字节（16 的倍数）后仍为 0，
+	// 因此只要给被调方留出 32 字节 shadow space（0x20 是 16 的倍数，不破坏对齐），
+	// 调用前 rsp%16 就仍然是 0 —— x64 调用约定要求 call 前 rsp%16 == 0。
 	UC_EMIT(a.push(x86::rcx));
 	UC_EMIT(a.push(x86::rdx));
 	UC_EMIT(a.push(x86::r9));
 	UC_EMIT(a.push(x86::rsi));
 	UC_EMIT(a.push(x86::rdi));
-	UC_EMIT(a.push(x86::rax));      // 6 个 push = 48；进入时 rsp%16=8 -> (8-48)%16=8
-	UC_EMIT(a.sub(x86::rsp, 8));    // 再减 8 -> rsp%16=0，满足 call 前对齐
+	UC_EMIT(a.push(x86::rax));       // 6 × 8 = 48，rsp%16 == 0
+	UC_EMIT(a.sub(x86::rsp, 0x20));  // 32 字节 shadow space；0x20 是 16 的倍数 -> rsp%16 仍为 0
 
 	UC_EMIT(a.mov(x86::rcx, x86::rbx));            // rcx = unit
 	UC_EMIT(a.mov(x86::rax, (uint64_t)g_getMaxDamage));
-	UC_EMIT(a.call(x86::rax));                     // eax = 真实上限
+	UC_EMIT(a.call(x86::rax));                     // 调用前 rsp%16 == 0，符合 x64 ABI
 	UC_EMIT(a.mov(x86::r8d, x86::eax));            // r8d = 真实上限（Range 上界）
 
-	UC_EMIT(a.add(x86::rsp, 8));
+	UC_EMIT(a.add(x86::rsp, 0x20));
 	UC_EMIT(a.pop(x86::rax));
 	UC_EMIT(a.pop(x86::rdi));
 	UC_EMIT(a.pop(x86::rsi));
