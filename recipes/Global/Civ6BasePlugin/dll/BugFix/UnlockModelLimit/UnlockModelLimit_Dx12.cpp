@@ -207,9 +207,23 @@ constexpr uintptr_t kIBRefReset    = 0x972556;   // sub_140971E70: lea rcx, m_Re
 constexpr uintptr_t kVBRefReset    = 0x9724F0;   // sub_140971E70: lea rcx, m_RefCount
 // Reset 里紧跟 lea 的 "mov r8d, <memset 长度>"：长度只覆盖【旧】容量。
 // 重定向后插件数组是 65536 项，不清满会让高索引的引用计数跨局残留。
-constexpr uintptr_t kIBRefResetLen  = 0x97204D;   // mov r8d, 8000h  (= 8192 项)
-constexpr uintptr_t kVBRefResetLen  = 0x971FE7;   // mov r8d, 8000h  (= 8192 项)
-constexpr uintptr_t kSPIRefResetLen = 0x972166;   // mov r8d, 10000h (= 16384 项)
+// 三个 memset 长度站点（IDA 逐个核对：都是紧跟 refcount 数组 lea 之后的那条
+// "mov r8d, <旧容量字节数>"，后面跟 call memset）。
+//
+// 【原来写的 0x97204D / 0x971FE7 / 0x972166 全部错位】实测它们落在别的指令中间
+// （分别是 mov byte ptr [rbp+60h],1 的第 4 字节、call EnterCriticalSection 的
+// 第 6 字节、dec dword ptr [r14+80h] 的第 2 字节），所以 dx12_PatchMovImm32 的
+// 41 B8 前置检查一律失败，日志刷三条：
+//   unexpected mov r8d bytes at ...: 01 4D / 00 48 / FF 8E
+// 这三条失败又让 dx12_ApplyRedirectPatches 返回 false，进而整组上限补丁被跳过。
+//
+// 正确位置与各自的 lea 目标（证明是同一个数组）：
+//   IB  0x97255D  前面 lea rcx, unk_146C730C0 = m_IBList + 0x80（IB.RefCount）
+//   VB  0x9724F7  前面 lea rcx, unk_14F2B6140 = m_VBList + 0x80（VB.RefCount）
+//   SPI 0x972676  紧跟 SPI/Reset(refcount) 的 lea（0x97266F）
+constexpr uintptr_t kIBRefResetLen  = 0x97255D;   // mov r8d, 08000h (8192 项 × 4)
+constexpr uintptr_t kVBRefResetLen  = 0x9724F7;   // mov r8d, 08000h (8192 项 × 4)
+constexpr uintptr_t kSPIRefResetLen = 0x972676;   // mov r8d, 10000h (16384 项 × 4)
 // sub_14096CC30 的两处：记录数组是 SIB+无base（4D 8D A0 <disp32>），ExtraData 是 RIP 相对（48 8D 05）。
 constexpr uintptr_t kVBRecRelease2 = 0x96D187;   // lea r12, [r8+记录数组]
 constexpr uintptr_t kVBExtRelease2 = 0x96D19C;   // lea rax, [rip+ExtraData]
@@ -656,11 +670,19 @@ static bool dx12_PatchMovImm32(uint64_t rva, uint32_t expectImm, uint32_t newImm
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
         return false;
     }
-    uint8_t orig[6];
+    uint8_t orig[7];
     memcpy(orig, (void*)addr, sizeof(orig));
     if (!(orig[0] == 0x41 && orig[1] == 0xB8)) {
         g_api->Log("[DX12] unexpected mov r8d bytes at 0x%llX (%s): %02X %02X",
             (unsigned long long)addr, name, orig[0], orig[1]);
+        return false;
+    }
+    // mov r8d, imm32 之后必须紧跟 call（即 memset）。这条检查防的是"RVA 写偏、
+    // 恰好落在另一条 41 B8 上"——那种情况 imm 可能凑巧相同，改下去就是静默破坏
+    // 别的函数。三个正确站点后面都是 E8 rel32。
+    if (orig[6] != 0xE8) {
+        g_api->Log("[DX12] %s 后面不是 call（0x%02X），RVA 可能偏了 @0x%llX",
+            name, orig[6], (unsigned long long)addr);
         return false;
     }
     const uint32_t oldImm = (uint32_t)orig[2] | ((uint32_t)orig[3] << 8)
@@ -1312,9 +1334,14 @@ static bool dx12_ApplyRedirectPatches() {
     P(kVBRefReset, vbBase + 0x80, vbRef, "VB/Reset(refcount)");
     // 同一条 Reset 里紧跟 lea 的 memset 长度必须一起改，否则只清旧容量，
     // 索引 >= 旧容量的引用计数会残留到下一局（详见 dx12_PatchMovImm32 的注释）。
-    if (dx12_PatchMovImm32(kIBRefResetLen, 0x8000, 0x10000, "IB/Reset(memset 16384)")) ++ok; else ++fail;
-    if (dx12_PatchMovImm32(kVBRefResetLen, 0x8000, 0x10000, "VB/Reset(memset 16384)")) ++ok; else ++fail;
-    if (dx12_PatchMovImm32(kSPIRefResetLen, 0x10000, 0x20000, "SPI/Reset(memset 32768)")) ++ok; else ++fail;
+    // 新长度必须等于【扩展数组的字节数】：kArrayItems(65536) × 4 = 0x40000。
+    // 原来写的 0x10000 / 0x20000 是按"容量翻倍"推的（8192→16384 项、16384→32768 项），
+    // 但数组实际按 65536 项分配 —— 只清前四分之一，索引 >= 16384 的引用计数会残留到
+    // 下一局。新分配是零页不掩盖问题：同一进程里 Reset 会随进/退局反复调用，
+    // 第二次起数组里已有非零值，残留就会被 AddResource 当成"槽位仍被占用"。
+    if (dx12_PatchMovImm32(kIBRefResetLen, 0x8000, 0x40000, "IB/Reset(memset 65536)")) ++ok; else ++fail;
+    if (dx12_PatchMovImm32(kVBRefResetLen, 0x8000, 0x40000, "VB/Reset(memset 65536)")) ++ok; else ++fail;
+    if (dx12_PatchMovImm32(kSPIRefResetLen, 0x10000, 0x40000, "SPI/Reset(memset 65536)")) ++ok; else ++fail;
     P(kVBRecRelease2, vbBase + 0x8400, vbRec, "VB/Release2(records)");
     P(kVBExtRelease2, vbBase + 0x58540, vbExt, "VB/Release2(extra)");
     P(kIBRecIndex, ibBase + 0x8400, ibRec, "IB/SetVbIb(records)");
