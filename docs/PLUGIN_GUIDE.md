@@ -282,13 +282,36 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 
 文明 6 每次更新（小补丁、启动器变动、平台更新等）都会让 PE 二进制的代码段（`.text`）与数据段（`.data`）排布发生位移。直接写死绝对 RVA，或者按硬编码偏移逐层解引用结构体，都会在更新后立刻失效甚至崩溃。
 
-Loader 内置了基于 PE 展开表（`.pdata`）的跨版本对齐机制（`PdataMatch`），符号库覆盖 **ExeDx11、ExeDx12 与 GameCoreXP2**。`HookAPI.h` 在此基础上提供了一组寻址封装，让插件不必自己处理版本差异。
+Loader 内置了基于 PE 展开表（`.pdata`）的跨版本对齐机制（`SymbolMatch`），符号库覆盖 **ExeDx11、ExeDx12 与 GameCoreXP2**。`HookAPI.h` 在此基础上提供了一组寻址封装，让插件不必自己处理版本差异。
 
-本章按这个顺序读最省事：**§5.2 `HookInfo`** 是核心写法，直接用它就能覆盖绝大多数需求（§5.1 的 AOB 语法是它的兜底手段，遇到多命中时再回来查）。§5.3–§5.6 针对特定目标类型——exe 双版本、全局数据槽、虚表、无法用符号定位的内部对象。**§5.7 是可选的可用性判断**，不读也不影响写插件；**§5.8 是查符号名的工具**（手上只有 RVA 时先用它）。**§5.9 讲函数序言校验的适用范围**——如果你打算用它来确认目标函数，先读它再决定。
+本章按这个顺序读最省事：**§5.2 `HookInfo`** 是核心写法 —— **函数只写 RVA / 符号名 / 虚表槽**，
+AOB 已经不在函数定位里用了（定位与消歧内化进了 loader 的匹配阶段）。
+**§5.4 讲数据槽定位**，那是唯一还需要 AOB 的地方。§5.3–§5.9 针对特定目标类型与工具。
 
-### 5.1 AOB 特征码语法
+---
 
-AOB（Array of Bytes）是本文多处用到的基础定位手段，语法由 `ResolveByPattern` 定义，`HookInfo.aob`、`ResolveDataByAob` 全部共用同一套规则。
+> ## 本章的 RVA、符号名和数据 AOB 都用工具取得
+>
+> 下面出现的每个 RVA、每个符号名、每段数据 AOB，都来自本仓库 `tools/` 下的工具。
+> 不要从反汇编窗口抄字节：掩码该打到哪、`disp32` 是数据段地址还是结构体偏移，
+> 靠肉眼看数值判断不了，工具是按指令语义算的。
+>
+> | 你要做的事 | 用什么 | 命令 |
+> |---|---|---|
+> | **函数**：RVA 查符号名（确认目标） | `rva_to_symbol.exe` | `tools\rva_to_symbol.exe -dx11 0x4CC640` |
+> | **函数**：符号名查 RVA | 同上 `symbol` 模式 | `tools\rva_to_symbol.exe -dx11 symbol <名字>` |
+> | **函数**：核对 RVA 与符号名是否对应 | 同上 `check` 模式 | `tools\rva_to_symbol.exe -dx11 check <RVA>:<名字>` |
+> | **数据**：给全局变量生成数据槽 AOB | `aobgen.py data` | `python tools/aobgen.py data --exe <exe> --slot m_VertexSizes=0x2D03C40` |
+> | **数据**：确认一条 AOB 还能用 | `aobgen.py check` | `python tools/aobgen.py check --exe <exe> --aob "名字=AOB"` |
+> | **数据**：产出一张 C++ AOB 表 | `aobgen.py data --emit-cpp` | `python tools/aobgen.py data --exe <exe> --slot ... --emit-cpp` |
+> | 游戏更新后刷新一批 RVA | `remap.py` | `python tools/remap.py --exe-old <旧exe> --exe <新exe> --rva -` |
+>
+> 工具都在本仓库 `tools/` 下随仓库分发。`rva_to_symbol.exe` 是静态单文件；
+> `aobgen.py` 已内联 HDE64，**只依赖 Python 标准库**，不再需要 capstone 或外部 helper。
+
+### 5.1 数据 AOB 语法（只用于全局变量）
+
+AOB（Array of Bytes）现在**只用于数据槽定位**（全局变量、单例），入口是 `ResolveDataByAob`。函数定位不再使用 AOB。语法由 `ResolveByPattern` 定义。
 
 **基本写法**：每个字节写成两位十六进制，字节之间可以用空格、Tab、逗号分隔，也可以直接连写（`488B??` 等价于 `48 8B ??`）。
 
@@ -316,26 +339,114 @@ AOB（Array of Bytes）是本文多处用到的基础定位手段，语法由 `R
 void* p = ResolveByPattern<void*>(api, kHookImageGameCoreXP2,
     "48 8B ?? ?? 74 ?? E8", kSectionText);
 
-// 命中多处时，用 index 指定取升序第几个（从 1 起，默认 1）：
+// ResolveByPattern 这个 API 支持按升序取第 N 个（从 1 起，默认 1）：
 void* p2 = ResolveByPattern<void*>(api, kHookImageGameCoreXP2,
     "48 83 EC 28 8B 15 ?? ?? ?? ??", kSectionText, 2);
+// 这个 index 只服务于插件自己的一次性定位。HookInfo 里没有 index——
+// 多命中时见下面"AOB 多命中的消歧"。
 ```
+
+**`|` 分段与 `xx`（只对 `ResolveDataByAob` 有意义）**
+
+数据槽的 AOB 可以写成 `48 8D 0D xx xx xx xx | 48 8D 0C 81 8B 81 80 00 00 00`：
+
+- `|` 标出指令段的边界，`ResolveDataByAob` 靠它确定"目标指令"是哪一段、段尾偏移 `E` 在哪，
+  再按 `目标 = 命中 + E + i32[命中 + D]` 解出全局地址（`D` 是 `xx` 组在整条 AOB 里的字节偏移）。
+- `xx` 是"这里是个 `disp32`，运行期现算，不要当特征字节比"——**必须恰好 4 个，且落在同一段**。
+- `|` 分段与 `xx` 通配只对数据槽（`ResolveDataByAob`）有意义；函数定位不走这条路。
 
 **两点使用注意**：
 
-1. **AOB 打得越短越容易撞车**。默认只取**首个**命中，一条过短的特征串很可能在别处先命中，从而定位到完全无关的代码。建议直接把你实际看到的那段指令（通常 15–30 字节）整段抄下来，只把确实会随版本变化的位移和立即数部位通配掉。
-2. **通配掉的范围决定了它的抗更新能力**。若把 `E8 ?? ?? ?? ??` 里的调用目标通配、却把紧随其后的 `48 89 87 30 02 00 00`（结构体偏移）写死，那么一旦结构体布局变化，这条 AOB 就会失效——**该通配的要通配到位**。
+1. **AOB 打得越短越容易撞车**。`ResolveDataByAob` 取**首个**命中，过短的特征串可能先在别处命中。`aobgen.py data` 会把窗口扩到最短唯一前缀，所以**别自己截短**——把生成结果整条贴过来。
+2. **通配掉的范围决定了它的抗更新能力**。若把 `E8 ?? ?? ?? ??` 里的调用目标通配、却把紧随其后的 `48 89 87 30 02 00 00`（结构体偏移）写死，那么一旦结构体布局变化，这条 AOB 就会失效——**该通配的要通配到位**。这正是别手写的原因：判断哪个 `disp32` 是地址、哪个是结构体偏移，靠肉眼看数值是分不出来的。
 
-当一段特征码确实无法扩到唯一时（例如多个函数体逐字节相同，差异只在被通配的 `disp32` 上），就用 `index` 按升序命中表的位置消歧。同一 `index` 也可以直接写进 `HookInfo`：
+**AOB 用仓库自带的 `tools/aobgen.py` 生成**（同时也在 Civ6DllLoader 仓库里，两边是同一份拷贝）。手抄容易犯的两个错：
+把 `[rcx+0x80]` 这类**结构体偏移**当成地址通配掉（白白损失唯一性），以及漏掉
+`[rdx+rax*8+0x2acb304]` 这类**数据表绝对位移**（数据段一搬就整条失效）。工具按指令语义判定：
 
-```cpp
-// 主路径用符号名；AOB 兜底时取升序第 2 个命中：
-constexpr HookInfo kMyFunc = HookName("GameCore::Some::Func", "48 83 EC 28 8B 15 ?? ?? ?? ??", 2);
-// 或配合 RVA 主路径：
-constexpr HookInfo kMyFunc2 = HookRva(0x100F40, "48 83 EC 28 8B 15 ?? ?? ?? ??", 2);
+| 部位 | 处理 | 理由 |
+|---|---|---|
+| `call`/`jmp`/`jcc` 的 rel8/rel32 | 通配 | 代码整体搬家就变 |
+| RIP 相对的 `disp32` | 通配 | 数据段搬家就变 |
+| 无基址的绝对 `disp32` | 通配 | 全局数组下标，随数据段变 |
+| `disp32 ≥` 数据段起始 RVA | 通配 | 结构体偏移跨不过 16 MB 的 `.text`，不会误伤 |
+| `[rcx+0x80]`、`[rbx+0x30]` 等结构偏移 | **保留** | 跨版本不变，是唯一性的主力 |
+| `mov r8d, 4` 这类立即数 | **保留** | 语义常数 |
+
+```text
+# 函数：RVA 查符号名（用于 HookName / 核对 HookRva）
+tools\rva_to_symbol.exe -dx11 0x946A67
+
+# 数据槽 AOB：| 分段 + xx xx xx xx，运行期从命中处现算 disp32
+python tools/aobgen.py data --exe <exe> --slot m_VertexSizes=0x2D03C40
+
+# 核对现成的 AOB：命中数、能不能唯一定位、跨版本位置对不对得上
+python tools/aobgen.py check --exe <exe> --aob "48 8D 0D ?? ?? ?? ?? 48 8B 14 D1"
+# 一条一行，index 可按条给（@N）；--cross 比对另一个 PE
+python tools/aobgen.py check --exe <旧exe> --cross <新exe> \
+    --aob "LockDyn=48 8D 0D ?? ?? ?? ?? 48 8B 14 D1@1" \
+    --aob "UI=C6 45 C0 0A | 8B 45 C0 | 48 8D 55 D0 | 48 8B 0D xx xx xx xx"
 ```
 
-> `index` 只在**同一段内**按地址升序计数。命中数不足 `index` 时返回 `nullptr` 并记日志（日志会打印实际命中数），不会越界读取。
+**游戏更新后批量重定位 RVA，用仓库自带的 `tools/remap.py`**：
+
+```text
+# 直接列 RVA
+python tools/remap.py --exe-old <旧exe> --exe <新exe> --rva 0x9404F2 0x940542
+
+# 从 stdin 读，每行一个，可写成 NAME=0xRVA，# 起注释
+python tools/remap.py --exe-old <旧exe> --exe <新exe> --rva - < sites.txt
+```
+
+它拿旧版里"从该 RVA 所在指令起、向后若干条指令"当指纹（所有 `disp`/`imm` 全通配），去新版里找同一条指令：
+
+```text
+[OK ] AddRefIB   0x9404F2   -> 0x940522    delta=0   index=1   按序号消歧：3 处命中里取第 1 个
+[OK ] LoadDLL    0xF8510    -> 0xF7CD0     delta=0   index=1   唯一（28 条指令 / 137 字节）
+[OK ] 0x940542  0x940542   -> 0x940572    delta=0   index=2   按序号消歧：3 处命中里取第 2 个
+
+合计 5 条，成功 5 条，失败 0 条
+位移分布：+0x30 x3，-0x840 x1，-0x210 x1
+```
+
+几点值得知道：
+
+- **`delta` 会一并给出**，运行时用 `new_rva` 当 RVA 主路径即可；表里的 `delta` 不用自己算。
+- **末尾那行位移分布**要看：绝大多数站点应共享同一个位移，离群的就是可疑的。
+- **不要用 `index`**：升序位置随版本重排必然指错。数据 AOB 唯一性不足时用 `--prepend` 补指令。
+- 只打印，不写文件。
+- 与 `aobgen.py` 的分工：`check --cross` 只**报告**"这条 AOB 在另一版还能不能定位"，`remap.py` 直接**算出新 RVA**。
+
+**要一张 C++ 表就直接让 `aobgen.py` 产出**，别手抄：
+
+```text
+python tools/aobgen.py data --exe <exe> --slot kFoo=0x2D03C40 kBar=0x2D03C80 \
+    --emit-cpp --struct DataAob --array kDataAobs \
+    --fields "rva aob delta index name" \
+    --note "数据槽表" --out MyDataAobs.h
+```
+
+`--struct` / `--array` / `--note` / `--out` 都好理解，**`--fields` 决定输出哪些字段、按什么顺序**，
+从 `rva` `aob` `delta` `index` `name` 里挑（逗号或空格分隔）。几个用法：
+
+| 想要 | 写法 |
+|---|---|
+| 按 RVA 查表（运行时 `if (site.rva != rva) continue;`） | `--fields "rva aob delta index name"` |
+| 只按名字/序号定位 | `--fields "aob index name"` |
+| 数据库全局槽（没有 delta 可言） | `aobgen.py data --slot NAME=RVA --emit-cpp --fields "rva aob index name"` |
+
+字段在这批条目里一个都不存在时会被自动跳过并注明，不会生成编译不过的代码。
+`data` 槽的 `delta` 就是这种情况——命中处就是那条引用指令，全局地址是运行期按 `xx` 现算的，
+所以它本来就没有 `delta`。
+
+生成的头文件自带 `constexpr <array>Count`，直接 `#include` 即可。
+
+函数体逐字节相同的孪生体（差异只在被通配的 `disp32` 或调用目标上）**不需要插件处理**：
+这类消歧（vices 的 call 序号、引用字符串、调用者集合）已经在 loader 的匹配阶段完成，
+`HookInfo` 里也没有对应字段。插件只写 RVA/符号名，剩下的交给匹配。
+
+**数据 AOB 唯一性不足时**：用 `--prepend` 向前补指令，不要用 `--index`——版本重排后
+「升序第几个」必然指错。补到唯一为止，或换一处引用该全局的指令（`--try-refs`）。
 
 **RIP 相对寻址专用语法**：用于 `ResolveDataByAob`（见 §5.4），在普通语法之上增加两条规则：
 
@@ -349,28 +460,36 @@ constexpr char kAob_UIManager[] = "48 8B 0D xx xx xx xx | E8 ?? ?? ?? ?? 48 89 8
 
 运行时按 `Hit + 目标段末偏移 + disp32` 算出绝对地址（即 `mov rcx, [rip+disp32]` 读的那个全局槽）。
 
-### 5.2 统一多级寻址模型：`HookInfo`（主路径 + AOB 自动兜底）
+### 5.2 函数寻址：`HookInfo`（RVA / 符号名 / 虚表槽）
 
-推荐使用 `HookInfo` 结构体来定义你的 Hook 目标。它将「主路径（RVA/符号名/虚表）」与「备用路径（AOB 特征码兜底）」统一打包：
+函数目标只描述「怎么找到它」，**不再携带 AOB**：
 
 ```cpp
-// 方式 A：以 RVA 为主路径，附带 AOB 兜底
-constexpr HookInfo kMyFunc = HookRva(0x64B400, "48 89 5C 24 ?? 57 48 83 EC 20");
+// 主路径：RVA（跨版本时由 loader 的 pdata 匹配统一矫正并做字节确认）
+constexpr HookInfo kMyFunc = HookRva(0x64B020);
 
-// 方式 B：以符号名为主路径，附带 AOB 兜底
-constexpr HookInfo kMyFuncByName = HookName(
-    "GameCore::Quests::Manager::AttemptNewQuests",
-    "48 89 5C 24 ?? 57 48 83 EC 20"
-);
+// 主路径：符号名（符号库命中时优先用它）
+constexpr HookInfo kMyFuncByName = HookName("GameCore::Quests::Manager::AttemptNewQuests");
 
-// 解析调用：
+// 主路径：虚表槽
+constexpr HookInfo kMyFuncBySlot = HookVTable("?vftable@Manager@Quests@GameCore@@", 7);
+
 void* target = ResolveByHookInfo(api, kHookImageGameCoreXP2, kMyFunc);
 ```
 
-**机制说明**：
+为什么不再写 AOB：函数体指纹、call 序号（vices）、引用字符串都已进容器，
+由 loader 在匹配阶段统一使用；AOB 兜底只会带来「多命中随机选一个」的风险，
+`HookInfo` 里也早已没有 `aob` / `vices` / `strings` 字段。
 
-1. **优先走 PdataMatch**：Loader 先拿旧 RVA 或符号名，用内嵌的展开表签名、序言哈希与单调链做跨版本对齐，找回当前地址。
-2. **失败后降级**：若对齐无法确认，`ResolveByHookInfo` 自动回退到 AOB 特征扫描（底层同为 `ResolveByPattern`，沿用 `HookInfo.index`）。
+**机制说明**：函数只走主路径——
+
+1. `HookRva`：用旧 RVA 查 loader 的 pdata 匹配表拿到当前地址，命中后还会用容器里的函数体指纹做**字节确认**（fail-closed，确认不了返回空）。
+2. `HookName`：符号库命中即用。
+3. `HookVTable`：按虚表名 + 槽序号定位。
+
+定位与消歧（头哈希、函数体指纹、call 序号 vices、引用字符串、调用者与调用图恢复）全部在
+loader 的匹配阶段完成，插件侧不需要、也不应该再写 AOB 兜底——多命中时按 AOB 取首个正是
+跨版本错钩的来源。
 
 ### 5.3 Exe 域双版本适配：`HookInfoExe`
 
@@ -379,14 +498,23 @@ void* target = ResolveByHookInfo(api, kHookImageGameCoreXP2, kMyFunc);
 ```cpp
 // 为 DX11 与 DX12 分别配置对应的 RVA 与 AOB：
 constexpr HookInfoExe kExeLoadDLL = {
-    HookRva(0xF8510, "48 81 EC 48 02 00 00 48 83 3D ?? ?? ?? ?? 00"),  // DX11 配置
-    HookRva(0xF8850, "48 81 EC 48 02 00 00 48 83 3D ?? ?? ?? ?? 00")   // DX12 配置
+    HookRva(0xF7CD0, "48 81 EC 48 02 00 00 48 83 3D ?? ?? ?? ?? 00"),  // DX11 配置
+    HookRva(0xF8690, "48 81 EC 48 02 00 00 48 83 3D ?? ?? ?? ?? 00")   // DX12 配置
 };
 
 // 自动按当前进程（DX11 或 DX12）解析对应配置：
 void* target = ResolveByHookInfoExe(api, kExeLoadDLL);
 ```
 `ResolveByHookInfoExe` 会探测当前进程的 exe 映像，选用匹配的那个分支，插件不必自己写判断。
+
+> 两个变体各写一份 RVA（用各自映像的符号库确认）：
+>
+> ```text
+> tools\rva_to_symbol.exe -dx11 0xF7CD0
+> tools\rva_to_symbol.exe -dx12 0xF8690
+> ```
+>
+> DX11/DX12 是两个独立构建，RVA 与指令排布都不同，必须各给一份；跨版本矫正由 loader 的匹配负责。
 
 ### 5.4 全局数据与单例槽定位：`ResolveDataByAob`（RIP 相对寻址）
 
@@ -405,6 +533,17 @@ if (slot) {
 }
 ```
 它读的是指令里的相对偏移，因此不受 `.data` 段基址或排布变动影响。
+
+> **数据槽 AOB 也用工具生成**——`xx` 必须恰好 4 个、必须落在同一段，段边界还得正好卡在完整指令上，
+> 位置错一个运行时就解析失败：
+>
+> ```text
+> # 给它那个全局变量的地址，工具自己去找哪条 RIP 相对指令引用它
+> python tools/aobgen.py data --exe <exe> --slot m_VertexSizes=0x2D03C40
+> ```
+>
+> 工具会回代验证：解出来的地址必须等于你给的那个，否则报 `!!` 并说明原因。
+> 一次要给多个槽就重复 `--slot`。
 
 ### 5.5 虚函数槽位符号寻址：`ResolveByVTable` / `HookVTable`
 
@@ -456,7 +595,7 @@ Stub 做的是**无痕中转**：被挂钩函数看到的参数寄存器（`rcx`
 
 ### 5.7 可用性判断（可选）：`GetSymbolDbState`
 
-前面几节的写法已经能自动处理版本差异——`HookInfo` 主路径失败会回退 AOB，`ResolveByName` / `ResolveByRva` 也会经 `PdataMatch` 矫正。**绝大多数插件不需要关心本节的内容**，照 §5.2 写就行。
+前面几节的写法已经能自动处理版本差异——`HookInfo` 主路径失败会回退 AOB，`ResolveByName` / `ResolveByRva` 也会经 `SymbolMatch` 矫正。**绝大多数插件不需要关心本节的内容**，照 §5.2 写就行。
 
 本节介绍的两个接口提供的是一份**状态快照**：告诉你内置符号库与当前映像对得上多少。它在两类场景下有用：
 
@@ -504,12 +643,19 @@ if (!fn) {
 
 仓库自带 `tools/rva_to_symbol.exe`（单文件，符号表在编译期嵌进去，不需要 Rust 环境）：
 这个工具输入RVA就能获取到Loader内嵌符号库中对应的符号。
-**注意：反编译不可能恢复所有符号，所以有符号名字和函数实际作用不一致是正常的。只要RVA能有个唯一对应的符号就行了，这份符号库未来大概率不会再更新，所以错误符号也不会有解析错误的风险（官方更新除外）。当然，如果你觉得错误符号会造成阅读困难，也可以直接使用RVA。**
+
+**注意：反编译不可能恢复所有符号，所以有符号名字和函数实际作用不一致是正常的。只要RVA能有个唯一对应的符号就行了，所以错误符号也不会有解析错误的风险（官方更新除外）。当然，如果你觉得错误符号会造成阅读困难，也可以直接使用RVA。**
+
+> **符号表随游戏版本刷新**：本仓库这份 `tools/rva_to_symbol.exe` 与当前版本的 `CivilizationVI.exe` /
+> `CivilizationVI_DX12.exe` / `GameCore_XP2_FinalRelease.dll` 对齐。**游戏更新后必须重新生成并同步过来**，
+> 否则查出的 RVA 会整体偏移。重新生成在 Civ6DllLoader 仓库：`python tools/gen_rva_map.py` 然后
+> `tools\rva_to_symbol\build.bat`（一键，含编译与安装），再把 exe 拷到本仓库 `tools/`。
+> 判断是否过期：拿一个已知函数 `check` 一下，对不上就是该刷新了。
 
 ```text
 tools\rva_to_symbol.exe -gamecore 0x5BDAC0
-tools\rva_to_symbol.exe -dx11 0x4D0D70
-tools\rva_to_symbol.exe -dx12 0x37AB0 0x37DE0
+tools\rva_to_symbol.exe -dx11 0x4CC640
+tools\rva_to_symbol.exe -dx12 0x37B30 0x37E60
 tools\rva_to_symbol.exe --list
 ```
 
@@ -520,10 +666,37 @@ tools\rva_to_symbol.exe --list
 | `-dx12` | `CivilizationVI_DX12.exe` | `kHookImageExeDx12` |
 
 **输入是 RVA，不是绝对地址**。IDA/x64dbg 里拿到的是绝对地址时要先减映像基址 `0x140000000`：
-`0x1404D0D70 - 0x140000000 = 0x4D0D70`。三个映像的 RVA 空间互不相通，所以必须显式给选择符——
+`0x1404CC640 - 0x140000000 = 0x4CC640`。三个映像的 RVA 空间互不相通，所以必须显式给选择符——
 工具不会给你一个"默认映像"。
 
-输出固定四栏：`kind` / `demangled` / `mangled` / `vtable_xrefs`，也可以用 `--demangled` 之类只取一栏；
+#### 三种查询模式
+
+| 模式 | 写法 | 用途 |
+|---|---|---|
+| `rva`（默认） | `-dx11 0x4CC640` | RVA → 符号信息 |
+| `symbol` | `-dx11 symbol AppLuaModdingLibrary::lEnableMod` | 符号名 → RVA |
+| `check` | `-dx11 check 0x4CC640:AppLuaModdingLibrary::lEnableMod` | 核对 RVA 与符号名是否对应 |
+
+`symbol` 模式先做精确匹配，查不到再退一步按"去掉参数表后的名字"匹配（`Foo::Bar(int)` → `Foo::Bar`），
+只在唯一命中时才认。同名多地址（模板实例化、重载、同码兄弟函数）会逐行列出所有 RVA 让你自己挑。
+
+`check` 模式是写 `HookName` 时最有用的一个：把准备写进去的 RVA 和符号名一起丢进去，
+它同时做正向和反向查表，对得上打印 `OK`，对不上打印 `!!` 并告诉你这个名字**实际**在哪个 RVA：
+
+```text
+> tools\rva_to_symbol.exe -dx11 check 0x4CC640:AppLuaModdingLibrary::lEnableMod
+OK  0x4CC640  AppLuaModdingLibrary::lEnableMod
+
+> tools\rva_to_symbol.exe -dx11 check 0x4CC640:GameCore::LoadDLL
+!!   0x4CC640  AppLuaModdingLibrary::lEnableMod
+      符号 GameCore::LoadDLL 实际在：0xF7CD0
+```
+
+`symbol` / `check` 也可以写成 `name` / `verify`。`check` 的退出码 0 表示全部对得上，1 表示有对不上的。
+
+#### 输出与限制
+
+`rva` 模式输出固定四栏：`kind` / `demangled` / `mangled` / `vtable_xrefs`，也可以用 `--demangled` 之类只取一栏；
 查不到打印 `0x...: not found`（退出码 1）。典型用法：
 
 ```text
@@ -531,15 +704,15 @@ tools\rva_to_symbol.exe --list
 tools\rva_to_symbol.exe -gamecore 0x5BDAC0 --demangled
 #   -> GameCore::Lua::Utility::RegisterScriptData
 
-# dx11 的 pRegister（引擎注册 Modding 脚本库的入口）：
-tools\rva_to_symbol.exe -dx11 0x4D0D70 --demangled
-#   -> AppLuaModdingLibrary::pRegister
+# dx11 的 lEnableMod（AppLuaModdingLibrary 的一个导出包装）：
+tools\rva_to_symbol.exe -dx11 0x4CC640 --demangled
+#   -> AppLuaModdingLibrary::lEnableMod
 
 # 一次查多个 RVA：
-tools\rva_to_symbol.exe -dx12 0x37AB0 0x37DE0 --demangled
+tools\rva_to_symbol.exe -dx12 0x37B30 0x37E60 --demangled
 ```
 
-拿到符号名之后，按 §5.2 写成 `HookName("GameCore::…")`，跨版本就交给 `PdataMatch` 矫正，尽量使用demangled符号，这样才能达到易读的目的，并且建议在注释里写上RVA，方便后续核查。
+拿到符号名之后，按 §5.2 写成 `HookName("GameCore::…")`，跨版本就交给 `SymbolMatch` 矫正，尽量使用demangled符号，这样才能达到易读的目的，并且建议在注释里写上RVA，方便后续核查。
 
 > 符号名来自 IDA 符号库，是**某一次分析**的快照，不是游戏官方导出。DX12 的 IDB 符号覆盖比 DX11稀。
 
@@ -597,7 +770,7 @@ E9 xx xx xx xx    jmp <trampoline>     ; 前 5 字节已被替换
 
 | 目的 | 推荐手段 |
 |---|---|
-| 跨版本定位 | `HookInfo` 的符号名主路径（Loader 的 `PdataMatch` 对齐） |
+| 跨版本定位 | `HookInfo` 的符号名主路径（Loader 的 `SymbolMatch` 对齐） |
 | 兜底 | AOB 特征码，且必须确认**在当前 IDB 内唯一命中** |
 | 确认目标是「活的」 | 调用后做轻量运行期自检（返回值范围、空指针、枚举合法性） |
 | 判断符号库是否可用 | `GetSymbolDbState`（见 §5.7），它给的是**全局状态**而非单点字节比对 |
@@ -689,7 +862,7 @@ if (s_patchTarget) {
 2. **已被挂钩的点位不能打补丁。** Loader 双向禁止这种组合（MinHook 会改写目标序言，两边各存一份"原始字节"必然互相覆盖）：目标 32 字节前导窗口内有钩子 → `Patch` 拒绝；反过来，已有补丁的区间 → `InstallHook` 拒绝。要改一个已挂钩的函数，请在 detour 里实现。
 3. **不同插件可以叠加补丁。** 每个 target 维护一个按应用顺序的 owner 栈，每层存的是"自己写入之前"的字节。因此 `Unpatch` 还原的是你打补丁时看到的状态，不会踩掉别人后打的补丁。
 4. **按"生效后不还原"来设计。** 把补丁当作在进程生命周期内持续有效，不要在卸载或换局时去撤销它。Loader 本身也不做任何自动回滚。
-5. **能装钩子就别打补丁。** 字节补丁与你抄下来的那个游戏版本绑定，更新后该处指令一变，写进去的就是垃圾；`InstallHook` 走 `PdataMatch` + AOB 双重定位，能跟随更新。
+5. **能装钩子就别打补丁。** 字节补丁与你抄下来的那个游戏版本绑定，更新后该处指令一变，写进去的就是垃圾；`InstallHook` 走 `SymbolMatch` + AOB 双重定位，能跟随更新。
 6. **函数序言校验要慎用。** 见 §5.9：函数入口会被 hook 改写成 `E9 xx xx xx xx`，此时"比对原始入口字节"必然失败，而失败原因与"游戏更新"无法区分。除非确定该函数不会被别人 hook，否则不要用它做定位判定。
 
 **`Unpatch` 慎用。** 它的正当场景是运行期动态开关某处修改（例如插件自带的配置项要即时生效）。用之前注意：
@@ -1333,7 +1506,7 @@ Duplicate plugin basename: kept <胜出路径> (v1.2.0.0), dropped <你的路径
 **A：触发了编译期门禁保护。** 你的插件定义了 `CIV6_PLUGIN_GLOBAL`，而这些接口属于 GameCore 对局专属接口（生命周期受对局创建/销毁限制，常驻插件调用会发生空指针或非法访问）。如果确实是玩法逻辑插件，应转为 GameCore 插件（定义 `CIV6_PLUGIN_GAMECORE` 并放入 `Plugins/GameCore/` 目录）。
 
 ### Q：游戏更新后插件需要重新编译发布吗？
-**A：通常不需要。** Loader 内置跨版本对齐（`PdataMatch`），插件若采用第 5 节推荐的 `HookInfo`、`ResolveByHookInfo` 或 `ResolveByName` 写法，旧 RVA 或符号名在更新后会自动矫正到新地址。若定位失败，可查看 `Documents/My Games/Sid Meier's Civilization VI/Logs/Civ6DllLoader_Loader.log` 中的警告。
+**A：通常不需要。** Loader 内置跨版本对齐（`SymbolMatch`），插件若采用第 5 节推荐的 `HookInfo`、`ResolveByHookInfo` 或 `ResolveByName` 写法，旧 RVA 或符号名在更新后会自动矫正到新地址。若定位失败，可查看 `Documents/My Games/Sid Meier's Civilization VI/Logs/Civ6DllLoader_Loader.log` 中的警告。
 
 ### Q：`OnUnload` 里要做什么清理吗？
 **A：不需要，保持空实现或直接不导出即可。** Loader 会自动回收钩子、参数捕获与消息订阅；退局或重载时，整个 GameCore 模块由引擎完整释放。详见 §3 的生命周期说明。
@@ -1354,7 +1527,7 @@ Duplicate plugin basename: kept <胜出路径> (v1.2.0.0), dropped <你的路径
 ## 附录 A：HookAPI 接口全表
 
 `HookAPI` 是插件侧的函数指针表，由 `HookAPI_Resolve(ctx)` 在 `OnLoad` 里按名字填好，
-每格要么是有效函数地址、要么是 `nullptr`。以下按用途分组列出全部 80 个入口。
+每格要么是有效函数地址、要么是 `nullptr`。以下按用途分组列出全部 81 个入口。
 
 **通用约定**：
 - 所有 `void* L` 参数都是 Lua 状态指针，**必须**是 `GetMainLuaState()` 的返回值或回调（`ScriptGlobalsFn` / `GameEventPushFn` / `LuaMethodFunc`）传入的那个 `L`；传 `nullptr` 会被拒绝并记日志。
@@ -1367,9 +1540,9 @@ Duplicate plugin basename: kept <胜出路径> (v1.2.0.0), dropped <你的路径
 |------|------|------|
 | `IsImageLoaded` | `bool(HookImageId)` | 该映像当前是否已加载。用于判断 GameCore 是否就绪。 |
 | `GetImageInfo` | `bool(HookImageId, HookImageInfo*)` | 取映像基址与大小。调用前把 `outInfo->structSize` 设为 `sizeof(HookImageInfo)`。 |
-| `ResolveByRva` | `void*(HookImageId, uintptr_t rva, size_t span)` | 按**旧版本 RVA** 解析，自动经 `PdataMatch` 矫正到当前版本。`span` 是要求可读的字节数，默认为 1。符号库无该映像时不做矫正、直接按原值解析（见 §5.7）。 |
+| `ResolveByRva` | `void*(HookImageId, uintptr_t rva)` | 按**旧版本 RVA** 解析，自动经 `SymbolMatch` 矫正到当前版本。符号库无该映像时不做矫正、直接按原值解析（见 §5.7）。 |
 | `ResolveByName` | `void*(HookImageId, const char*)` | 按符号名解析（demangled 友好名与 MSVC 修饰名都支持），同样经过跨版本矫正。 |
-| `ResolveByRvaEx` | `void*(HookImageId, uintptr_t rva, size_t span, HookImageSection)` | **不做**矫正的裸 RVA，可指定段。仅在你已自行算好当前版本坐标时使用。 |
+| `ResolveByRvaEx` | `void*(HookImageId, uintptr_t rva, HookImageSection)` | **不做**矫正的裸 RVA，可指定段。仅在你已自行算好当前版本坐标时使用。 |
 | `ResolveByPattern` | `void*(HookImageId, const char* pattern, HookImageSection, uint32_t index)` | AOB 特征搜索（语法见 §5.1），返回指定段内升序第 `index` 个命中（从 1 起，传 0 视为 1）。 |
 | `ResolveByVTable` | `void*(HookImageId, const char* vtableSymbol, uint32_t index)` | 按虚表符号名 + 槽序号（0 起）解析虚函数地址。 |
 | `GetSymbolDbState` | `HookApiSymbolDbState(HookImageId)` | 符号库与映像的匹配状态快照。可选，用于区分"函数不存在"与"符号库不可用"，见 §5.7。 |
@@ -1606,9 +1779,7 @@ api->LocDestroy(loc);
 |------|------|------|
 | `GetPlayer` ✱ | `void*(int playerId)` | 取玩家对象指针。对局开始前返回 nullptr。 |
 | `MakeHash` | `uint32_t(const char*)` | 与引擎 `GameCore::Utilities::MakeHash` 逐位一致的 CRC32。**纯本地计算**，对局前/重载后都能用。 |
-| `Log` | `void(const char* fmt, ...)` | 写 `Civ6DllLoader_Loader.log`。 |
-
-```cpp
+| `ModifierSubjects` / `ModifierEffectDesc::subjects[]` | 结构体 | 自定义 Effect 声明“要哪些接口”，由 Loader 转换。注册时把 16 字节接口 GUID 填进 `desc.subjects[]`（最多 8 个），Loader 在进 `Apply` 之前逐个 `QueryInterface` 好，回调签名是 `Apply(void* self, const ModifierSubjects* subjects, int run)`。`subjects->values[i]` 与 `desc.subjects[i]` 一一对应，`iface` 为 nullptr 表示这个 subject 不响应那个接口（例如挂在 `TraitModifiers` 上的对象没有 `IPlotInterface`）。**插件侧不写 QI**；取槽用 `Civ6SDK/GameCore/Effects/Interfaces.h` 里的 `IPlotInterface` / `IPlayerInterface` 等类。 |
 uint32_t h = api->MakeHash("QUEST_SEND_TRADE_ROUTE");   // 与引擎内部哈希一致
 api->Log("hash of quest = 0x%08X", h);
 ```
@@ -1631,17 +1802,17 @@ inline bool HookAPI_RequireAll(const HookAPI* api, M... members);
 | 头文件内的辅助工具 | 说明 |
 |--------------------|------|
 | `HookContext_IsCompatible(ctx)` | 检查 Loader 与插件是否同一次构建（比较 `structSize` + `apiVersion`）。`OnLoad` 开头调一次，返回 0 就 `return 0` 让加载失败。 |
-| `HookAPI_Resolve(ctx)` | 按名字把 80 个入口解析进本模块私有的表，返回其指针。幂等；同一插件的多个 `.cpp` 共享同一份。 |
+| `HookAPI_Resolve(ctx)` | 按名字把 81 个入口解析进本模块私有的表，返回其指针。幂等；同一插件的多个 `.cpp` 共享同一份。 |
 | `HookAPI_RequireAll(api, &HookAPI::A, &HookAPI::B)` | 检查指定入口是否都解析成功。只列自己用到的；缺项返回 false，用于优雅退出。 |
 | `ResolveByName<T>(api, image, name)` | `ResolveByName` 的返回类型转换封装。 |
-| `ResolveByRva<T>(api, image, rva, span)` | 同上。 |
-| `ResolveByRvaEx<T>(api, image, rva, section, span)` | 同上。 |
+| `ResolveByRva<T>(api, image, rva)` | 同上。 |
+| `ResolveByRvaEx<T>(api, image, rva, section)` | 同上。 |
 | `ResolveByPattern<T>(api, image, pattern, section, index)` | 同上，`index` 默认为 1。 |
 | `ResolveByVTable<T>(api, image, sym, index)` | 同上。 |
 | `InstallHook(api, target, detour, &orig)` | 免去手动 `reinterpret_cast`。 |
 | `HookRva` / `HookName` / `HookVTable` | 构造 `HookInfo` 的 `constexpr` 工厂。 |
-| `ResolveByHookInfo(api, image, info, span)` | 解析 `HookInfo`（主路径失败自动走 AOB 兜底）。 |
-| `ResolveByHookInfoExe(api, infoExe, span)` | 自动识别 DX11/DX12 后解析。 |
+| `ResolveByHookInfo(api, image, info)` | 解析 `HookInfo`（主路径失败自动走 AOB 兜底）。 |
+| `ResolveByHookInfoExe(api, infoExe)` | 自动识别 DX11/DX12 后解析。 |
 | `ResolveDataByAob(api, image, aob, index)` | RIP 相对寻址，解出全局数据槽。 |
 
 ---
@@ -1704,3 +1875,141 @@ void OnMessage(const char* topic, const void* data, size_t len) {
 **部署**：把编译出的 `MyGameplayPlugin.dll` 放进 `MyMod/Binaries/Win64/Plugins/GameCore/`。
 
 **验证**：进对局后打开 FireTuner 执行 `print(MyMod.Version())`，应输出 `MyMod v1.0`；同时 `Civ6DllLoader_Loader.log` 中应出现 `MyMod: loaded`。
+
+---
+
+## 9. 用 Civ6SDK 直接调游戏函数（进阶）
+
+前面所有章节讲的都是"通过 HookAPI 做 hook / 扩 Lua"。如果你要做的是**在 C++ 里直接读写游戏状态**
+（改单位血量、枚举玩家城市、挂 modifier、读 SQL 定义），不用自己去逆符号 —— 用仓库里的 Civ6SDK。
+
+### 9.1 它是什么
+
+`include/Civ6SDK/`：146 个头文件，把 GameCore 里约 1700 个函数包成 C++ 方法。
+
+```cpp
+#include "Civ6SDK/Core/Init.h"
+#include "Civ6SDK/GameCore/Entities/Unit.h"
+
+if (unit->CanAttack()) { ... }        // 不需要地址、不需要 hook
+unit->SetDamage(50);
+```
+
+每个方法内部就是一次 `ResolveByName` 的缓存调用，**不安装 hook、不改游戏代码**。
+
+### 9.2 三步接入
+
+**① 编译期加两个 include 路径**
+
+```
+$(Civ6DllMods)\include
+$(Civ6DllMods)\recipes\GameCore\FourRing\dll     ← 为了 HookAPI.h
+```
+
+**② `OnLoad` 里初始化一次**
+
+```cpp
+#include "Civ6SDK/Core/Init.h"
+
+extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
+    if (!HookContext_IsCompatible(ctx)) return 0;
+    HookAPI* api = HookAPI_Resolve(ctx);
+    if (!HookAPI_RequireAll(api, &HookAPI::Log, &HookAPI::ResolveByName)) return 0;
+
+    Civ6SDK::Init(api);      // ← 就这一行，之后所有 SDK 方法可用
+    return 1;
+}
+```
+
+SDK 只用 `ResolveByName` 和 `Log` 两个入口，所以 `RequireAll` 里列这两个就够。
+
+**③ 直接调**
+
+```cpp
+auto* u = gameCore->GetUnit(unitId);
+if (!u) return;
+u->SetDamage(0);
+api->Log("unit now has %d hp", u->GetMaxDamage());
+```
+
+### 9.3 三件必须知道的事
+
+**① 解析失败不崩，返回默认值**
+
+每个方法在解析失败时只告警一次，然后返回 ``Ret{}``（0 / false / nullptr）。
+如果"真的返回 0"和"没解析到"需要区分，用 `TryInvoke`：
+
+```cpp
+if (auto hp = unit->GetMaxDamage().TryInvoke()) {
+    // hp 有值
+}
+```
+
+**② 引擎容器不能当 `std::vector` 用**
+
+```cpp
+std::vector<T, GameEffects::Memory::Allocator<T>>   // 引擎的
+```
+
+布局与 `std::vector` 一样，但**分配器不同**：按值接收再析构就是用错分配器释放，必崩。
+SDK 的对应做法是只读视图：
+
+```cpp
+auto mods = modSystem->GetAllModifiersRaw();   // SretSpan<shared_ptr<IModifier>>
+for (auto& m : mods) { ... }                   // 只读迭代，不要长期持有
+```
+
+带 `Raw` 后缀的都在提醒：**生命周期归引擎，要留就自己拷贝元素**。
+
+**③ 实体是"视图"，不是"对象"**
+
+`GameCore::Unit::Instance*` 是从游戏内部拿到的指针，不是你能 new/delete 的东西。
+SDK 里这些类没有构造函数、没有虚函数、没有 `sizeof` 依赖 —— 只拿来读字段、调方法。
+
+### 9.4 自检：这个版本的 SDK 还能用吗
+
+游戏更新后符号会漂移。跑一次全量自检就知道：
+
+```cpp
+#include "Civ6SDK/SelfTest.h"
+
+Civ6SDK::Init(api);
+auto r = Civ6SDK::SelfTest::Run(api);
+api->Log("SDK: %llu/%llu resolved, %llu failed", r.resolved, r.total, r.failed);
+```
+
+当前版本是 **3797 个符号 0 失败**。如果这个数字掉下来，说明 Loader 的符号库或版本对齐需要处理
+（见 Civ6DllLoader 的 `docs/ARCHITECTURE.md` §7）。
+
+注意它的边界：**取到地址只证明名字对、映像里有，不证明 ABI 对**。参数顺序错、sret 槽位错
+这类问题只有真正调用才会暴露。
+
+### 9.5 找函数的方法
+
+SDK 是按面向对象组织的，目录即分类：
+
+```
+GameCore/Entities/        Unit / Player / City / Plot / District / Game
+  Player/                  Culture / Diplomacy / Religion / Techs / Resources ...
+  City/                    BuildQueue / Buildings / Districts / Culture
+  AI/                      Tactical / CityBuild / Diplomatic / ValueManager
+GameCore/Managers/         各种 Manager
+GameCore/Lua/              Lua API 的 C++ 后端（IPlot / IUnit / IPlayer ...）
+GameCore/Effects/          Modifier / Requirement 全套
+GameCore/Definitions/      SQL 定义表
+GameCore/Map/              地图 / 河流 / 领土 / 可见性
+GameCore/Namespace/Types.h 枚举 ↔ 字符串（139 个重载）
+```
+
+**想找某个 Lua API 对应的 C++ 函数，优先查 `GameCore/Lua/`** —— 那组覆盖率最高（98%），
+方法名和 Lua 侧基本一一对应。
+
+### 9.6 什么时候不该用它
+
+- **只改一处行为**：直接 hook 那个函数更简单，SDK 是"调"不是"拦"
+- **要改 Lua 侧**：用 §6.5 的 `PushLuaMethods`，不需要 SDK
+- **需要 exe 侧（DX11/DX12）的函数**：SDK 没做这块，原因见 `Civ6SDK/README.md`
+
+---
+
+

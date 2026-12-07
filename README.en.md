@@ -25,7 +25,7 @@ Plugins fall into two categories by lifecycle; **both the deployment directory a
 
 | Project | Description |
 | --- | --- |
-| [Civ6BasePlugin_GameCore](recipes/GameCore/Civ6BasePlugin_GameCore/README.md) | Base plugin set. **Fixes 7 vanilla defects** (Great Work assignment stutter / Great Work types and slots cannot be added / yield bonuses do not stack / changing Great Work slot counts swallows already-placed Great Works / Great Works do not trigger attached Modifiers / `InitUnitValidAdjacentHex` returns nil / units with more than 100 HP cannot be killed) + **adds 3 groups of Lua interfaces** (Great Works / Modifiers / unit levels) + **2 custom Requirements** (player property threshold / plot road type) + **1 custom Effect** (`EFFECT_ADJUST_PLOT_PROPERTY`) |
+| [Civ6BasePlugin_GameCore](recipes/GameCore/Civ6BasePlugin_GameCore/README.md) | Base plugin set. **Fixes 9 vanilla defects** (Great Work assignment stutter / Great Work types and slots cannot be added / yield bonuses do not stack / changing Great Work slot counts swallows already-placed Great Works / Great Works do not trigger attached Modifiers / `InitUnitValidAdjacentHex` returns nil / units with more than 100 HP cannot be killed / peace Requirements never refresh when a war ends by elimination / `SetTerrainType` does not refresh the 3D terrain **(work in progress)**) + **adds 3 groups of Lua interfaces** (Great Works / Modifiers / unit levels) + **2 custom Requirements** (player property threshold / plot road type) + **1 custom Effect** (`EFFECT_ADJUST_PLOT_PROPERTY`) |
 | [FourRing](recipes/GameCore/FourRing/README.md) | The smallest real hook: makes `ComputePlotsFromRadius` always return 43 (the call site adds 18 to get 61), demonstrating symbol lookup by name + `InstallHook` |
 
 > Every project directory carries a `README.md` explaining what it changes, how the target was located, and which pitfalls were hit. The table links go straight there.
@@ -37,7 +37,6 @@ Plugins fall into two categories by lifecycle; **both the deployment directory a
 | Document | Content |
 | --- | --- |
 | [PLUGIN_GUIDE.en.md](docs/PLUGIN_GUIDE.en.md) | **The main document.** Plugin project configuration, address resolution (symbol name + AOB fallback), Hook / Patch, Lua extensions, asmjit-generated detours, troubleshooting table, and **§5.9 the scope in which prologue checks are valid** |
-| [DX12_UNLOCKMODELLIMIT_ANALYSIS.md](docs/DX12_UNLOCKMODELLIMIT_ANALYSIS.md) | Analysis of porting UnlockModelLimit from DX11 to DX12 (IDA evidence from a live binary). **Chinese only** |
 | [template/](docs/template/) | Mod directory template: `.modinfo`, Data SQL, UI XML/Lua |
 
 ---
@@ -48,10 +47,17 @@ Plugins fall into two categories by lifecycle; **both the deployment directory a
 2. Then build this repository's plugin projects. You can open `Recipes.sln` at the repo root to build everything at once, or MSBuild a single `.vcxproj`:
 
    ```powershell
-   & 'MSBuild.exe' `
-     'recipes\Global\Civ6BasePlugin\dll\Civ6BasePlugin_Global.vcxproj' `
-     /p:Configuration=Release /p:Platform=x64
+   .\build_global.bat        # Global only
    ```
+
+   ```powershell
+   & 'MSBuild.exe' .\Recipes.sln -t:Civ6BasePlugin_Global `
+     -p:Configuration=Release -p:Platform=x64 -m -v:minimal
+   ```
+
+   Build through the **solution**, never a bare `.vcxproj`: `$(SolutionDir)include` is only defined
+   while MSBuild processes a `.sln`. A bare project makes it collapse to a relative path and the build
+   fails with `cannot open include file: HookAPI.h`.
 
 3. Artifacts are written uniformly to `x64/Release/<Name>.dll` at the repository root.
 4. Place them into the mod's `Plugins/Global/` or `Plugins/GameCore/` according to the plugin domain. **DLLs placed directly in the `Plugins/` root are ignored.**
@@ -82,21 +88,27 @@ Common project requirements: `x64`, C++20, `/utf-8` (the repository convention i
 
 ## Tools
 
-The repository ships one tool: `tools/rva_to_symbol.exe`.
+The repository ships two tools: `tools/rva_to_symbol.exe` (symbol lookup) and `tools/sdk_audit.py`
+(health check for every binding under `include/Civ6SDK/`).
+
+`rva_to_symbol` loads the **new** symbol DB; `sdk_audit.py` checks each binding against **both**:
+the new DB (does this RVA name a function?) and the old DB under
+`Civ6DllLoader/tools/materials_old` — the runtime resolves names through the container, which is
+built from the old DB, so a name folded away by ICF in the new build is still legitimate.
 
 It embeds the loader's symbol DB (a single file, embedded at compile time, no extra environment needed). Give it an RVA and it looks up the symbol name:
 
 ```text
 tools\rva_to_symbol.exe -gamecore 0x3A5A60          # GameCore_XP2_FinalRelease.dll
-tools\rva_to_symbol.exe -dx11     0x4D0D70          # CivilizationVI.exe
-tools\rva_to_symbol.exe -dx12     0x37AB0           # CivilizationVI_DX12.exe
+tools\rva_to_symbol.exe -dx11     0x4CC640          # CivilizationVI.exe
+tools\rva_to_symbol.exe -dx12     0x37B30           # CivilizationVI_DX12.exe
 tools\rva_to_symbol.exe --list                     # list available images and symbol DB files
 tools\rva_to_symbol.exe -gamecore 0x3A5A60 --demangled   # one column only
 ```
 
 **The input is an RVA, not an absolute address** — what you get in IDA is a VA, so subtract the image base first. The three images have separate RVA spaces, so the selector must be explicit.
 
-Once you have the symbol name, write it as `HookName("GameCore::…")`; cross-version correction is handled by `PdataMatch`. See [plugin guide §5.8](docs/PLUGIN_GUIDE.en.md).
+Once you have the symbol name, write it as `HookName("GameCore::…")`; cross-version correction is handled by `SymbolMatch`. See [plugin guide §5.8](docs/PLUGIN_GUIDE.en.md).
 
 ---
 

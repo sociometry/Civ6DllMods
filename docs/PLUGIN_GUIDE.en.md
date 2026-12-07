@@ -283,9 +283,31 @@ Key points:
 
 Every Civilization 6 update (hotfix, launcher change, platform update, etc.) shifts the layout of the code section (`.text`) and the data section (`.data`) of the PE binary. Hardcoding absolute RVAs, or dereferencing structs layer by layer along hardcoded offsets, will break immediately — or even crash — after an update.
 
-The Loader ships a cross-version alignment mechanism based on the PE unwind table (`.pdata`) (`PdataMatch`), and the symbol DB covers **ExeDx11, ExeDx12 and GameCoreXP2**. On top of that, `HookAPI.h` provides a set of addressing wrappers, so plugins do not need to handle version differences themselves.
+The Loader ships a cross-version alignment mechanism based on the PE unwind table (`.pdata`) (`SymbolMatch`), and the symbol DB covers **ExeDx11, ExeDx12 and GameCoreXP2**. On top of that, `HookAPI.h` provides a set of addressing wrappers, so plugins do not need to handle version differences themselves.
 
 Reading this chapter in the following order costs the least effort: **§5.2 `HookInfo`** is the core form; using it directly covers the vast majority of needs (the AOB syntax in §5.1 is its fallback — come back to check it when you hit multiple matches). §5.3–§5.6 target specific kinds of goals: the two exe builds, global data slots, vtables, and internal objects that cannot be located by symbol. **§5.7 is an optional availability check**; skipping it does not affect plugin writing; **§5.8 is the tool for looking up a symbol name** (use it first when all you have is an RVA). **§5.9 discusses the applicable scope of function prologue checks** — if you plan to use one to confirm the target function, read it before deciding.
+
+---
+
+> ## Get the AOBs and symbol names in this chapter from the tools
+>
+> Every AOB and every symbol name below comes from the tools under `tools/`. Get yours the same way rather than copying bytes out
+> of a disassembly view: where the mask belongs, and whether a `disp32` is a data-section address or a struct offset, cannot be
+> judged by eye — the tool decides by instruction semantics.
+>
+> | What you want to do | Tool | Command |
+> |---|---|---|
+> | Generate an AOB for an RVA/function | `aobgen.py site` | `python tools/aobgen.py site --exe <exe> --rva 0x946A67` |
+> | Generate a data-slot AOB for a global | `aobgen.py data` | `python tools/aobgen.py data --exe <exe> --slot m_VertexSizes=0x2D03C40` |
+> | Check that an AOB still works | `aobgen.py check` | `python tools/aobgen.py check --exe <exe> --aob "name=AOB"` |
+> | Emit a whole C++ AOB table | `aobgen.py --emit-cpp` | `python tools/aobgen.py site --exe <exe> --rva ... --emit-cpp` |
+> | Refresh a batch of RVAs after an update | `remap.py` | `python tools/remap.py --exe-old <old exe> --exe <new exe> --rva -` |
+> | RVA to symbol name | `rva_to_symbol.exe` | `tools\rva_to_symbol.exe -dx11 0x4CC640` |
+> | Symbol name to RVA | same, `symbol` mode | `tools\rva_to_symbol.exe -dx11 symbol <name>` |
+> | Confirm an RVA and a name match | same, `check` mode | `tools\rva_to_symbol.exe -dx11 check <RVA>:<name>` |
+>
+> All three ship in this repository's `tools/`; no setup is needed (the Python scripts need Python plus capstone, and
+> `rva_to_symbol.exe` is a static single file).
 
 ### 5.1 AOB Signature Syntax
 
@@ -317,26 +339,132 @@ The last row is a silent mismatch: no error, but it matches a different pattern.
 void* p = ResolveByPattern<void*>(api, kHookImageGameCoreXP2,
     "48 8B ?? ?? 74 ?? E8", kSectionText);
 
-// When there are multiple hits, use index to pick which one in ascending order (1-based, default 1):
+// The ResolveByPattern API accepts an ascending ordinal (1-based, default 1):
 void* p2 = ResolveByPattern<void*>(api, kHookImageGameCoreXP2,
     "48 83 EC 28 8B 15 ?? ?? ?? ??", kSectionText, 2);
 ```
 
+**`|` segments and `xx` (only meaningful for `ResolveDataByAob`)**
+
+A data-slot AOB can be written as `48 8D 0D xx xx xx xx | 48 8D 0C 81 8B 81 80 00 00 00`:
+
+- `|` marks instruction boundaries. `ResolveDataByAob` uses it to determine which segment is the "target instruction" and where its end offset `E` is,
+  then resolves the global address as `target = hit + E + i32[hit + D]` (`D` is the byte offset of the `xx` group within the whole AOB).
+- `xx` means "a `disp32` lives here; compute it at runtime, do not compare it as a signature byte" — there must be **exactly four, all in the same segment**.
+- For `ResolveByPattern` / `HookInfo.aob`, `|` is skipped (it does not affect matching) and `xx` behaves like `??`.
+  So the same text works both as a data-slot AOB and as an ordinary fallback signature.
+
 **Two usage notes**:
 
-1. **The shorter the AOB, the easier it collides**. By default only the **first** hit is taken, so an over-short signature string can very likely hit somewhere else first, resolving to completely unrelated code. It is recommended to copy the whole run of instructions you actually see (usually 15–30 bytes) and wildcard only the displacement and immediate positions that really change between versions.
-2. **The wildcarded range determines its resilience to updates**. If you wildcard the call target in `E8 ?? ?? ?? ??` but hardcode the immediately following `48 89 87 30 02 00 00` (a struct offset), then as soon as the struct layout changes this AOB stops working — **wildcard what should be wildcarded, all the way**.
+1. **The shorter the AOB, the easier it collides**. By default only the **first** hit is taken, so an over-short signature string can very likely hit somewhere else first, resolving to completely unrelated code. The tool grows the window until it is unique, or tells you which ascending hit to take (`index`), so **do not truncate it yourself** — paste the generated result whole.
+2. **The wildcarded range determines its resilience to updates**. If you wildcard the call target in `E8 ?? ?? ?? ??` but hardcode the immediately following `48 89 87 30 02 00 00` (a struct offset), then as soon as the struct layout changes this AOB stops working — **wildcard what should be wildcarded, all the way**. That is precisely why you should not hand-write it: telling an address `disp32` from a struct-offset `disp32` by eye is not possible.
 
-When a signature really cannot be extended to uniqueness (for example several function bodies are byte-identical and differ only in a wildcarded `disp32`), use `index` to disambiguate by position in the ascending hit table. The same `index` can also be written directly into `HookInfo`:
+**Generate AOBs with the bundled `tools/aobgen.py`** (also present in the Civ6DllLoader repository; both are the same copy). The two mistakes hand-copying tends to make are
+wildcarding a **struct offset** such as `[rcx+0x80]` as if it were an address (needlessly losing uniqueness), and missing a
+**data-table absolute displacement** such as `[rdx+rax*8+0x2acb304]` (the whole AOB dies the moment the data section moves). The tool decides by instruction semantics:
 
-```cpp
-// Symbol name as the primary path; take the 2nd ascending hit when falling back to AOB:
-constexpr HookInfo kMyFunc = HookName("GameCore::Some::Func", "48 83 EC 28 8B 15 ?? ?? ?? ??", 2);
-// Or combined with an RVA primary path:
-constexpr HookInfo kMyFunc2 = HookRva(0x100F40, "48 83 EC 28 8B 15 ?? ?? ?? ??", 2);
+| Part | Treatment | Reason |
+|---|---|---|
+| rel8/rel32 of `call`/`jmp`/`jcc` | wildcard | changes when code moves as a whole |
+| RIP-relative `disp32` | wildcard | changes when the data section moves |
+| absolute `disp32` with no base | wildcard | global array index, follows the data section |
+| `disp32 >= ` the data section's start RVA | wildcard | a struct offset cannot span the 16 MB `.text`, so nothing else is hit |
+| struct offsets such as `[rcx+0x80]`, `[rbx+0x30]` | **keep** | stable across versions; they carry most of the uniqueness |
+| immediates such as `mov r8d, 4` | **keep** | semantic constants |
+
+```text
+# site AOB: hit + delta = target
+python tools/aobgen.py site --exe <exe> --rva 0x946A67
+
+# data-slot AOB: | segments + xx xx xx xx, disp32 computed at runtime
+python tools/aobgen.py data --exe <exe> --slot m_VertexSizes=0x2D03C40
+
+# check an existing AOB: hit count, uniqueness, and whether positions still line up in another build
+python tools/aobgen.py check --exe <exe> --aob "48 8D 0D ?? ?? ?? ?? 48 8B 14 D1"
+# one AOB per line, index per entry via @N; --cross compares against another PE
+python tools/aobgen.py check --exe <old exe> --cross <new exe> \
+    --aob "LockDyn=48 8D 0D ?? ?? ?? ?? 48 8B 14 D1@1" \
+    --aob "UI=C6 45 C0 0A | 8B 45 C0 | 48 8D 55 D0 | 48 8B 0D xx xx xx xx"
 ```
 
-> `index` counts by ascending address **within the same section only**. If the hit count is less than `index`, it returns `nullptr` and logs (the log prints the actual hit count); it never reads out of bounds.
+**After a game update, relocate a batch of RVAs with the bundled `tools/remap.py`**:
+
+```text
+# RVAs on the command line
+python tools/remap.py --exe-old <old exe> --exe <new exe> --rva 0x9404F2 0x940542
+
+# or from stdin, one per line, optionally NAME=0xRVA, # starts a comment
+python tools/remap.py --exe-old <old exe> --exe <new exe> --rva - < sites.txt
+```
+
+It takes "the instruction at that RVA plus the next few instructions" from the old build as a fingerprint (every
+`disp`/`imm` wildcarded), finds the same instruction in the new build, and derives the new RVA:
+
+```text
+[OK ] AddRefIB   0x9404F2   -> 0x940522    delta=0   index=1   ordinal tie-break: hit 3 of 3, taking #1
+[OK ] LoadDLL    0xF8510    -> 0xF7CD0     delta=0   index=1   unique (28 instructions / 137 bytes)
+
+total 5, succeeded 5, failed 0
+displacement histogram: +0x30 x5
+```
+
+Worth knowing:
+
+- **`delta` is reported too**; use `new_rva` as the RVA primary path — you do not compute the delta yourself.
+- **Watch the displacement histogram**: nearly every site should share one displacement, and an outlier is suspect.
+- **Do not use `index` for sibling functions**: for bodies that are byte-identical apart from one global pointer, the ascending position shifts on every rebuild; use conjunction instead (see "Multi-hit AOB disambiguation").
+- It prints only, never writes a file.
+- Division of labour with `aobgen.py`: `check --cross` only **reports** whether an AOB still resolves in another build, while `remap.py` **computes the new RVA**.
+
+**If you want a C++ table, have `aobgen.py` emit it** — do not hand-copy:
+
+```text
+python tools/aobgen.py site --exe <exe> --rva 0x946A67 0x940522 \
+    --emit-cpp --struct Dx11SiteAob --array kDx11SiteAobs \
+    --fields "rva aob delta index name" \
+    --note "DX11 patch site table" --out MySites.h
+```
+
+`--struct` / `--array` / `--note` / `--out` are self-explanatory; **`--fields` picks which fields appear and in what order**,
+chosen from `rva` `aob` `delta` `index` `name` (comma or space separated). Common choices:
+
+| You want | Write |
+|---|---|
+| Lookup by RVA (`if (site.rva != rva) continue;` at runtime) | `--fields "rva aob delta index name"` |
+| Locate by name/ordinal only | `--fields "aob index name"` |
+| Database global slot (no delta to speak of) | `aobgen.py data --slot NAME=RVA --emit-cpp --fields "rva aob index name"` |
+
+A field that does not exist on any entry is skipped with a note rather than producing code that will not compile.
+That is exactly the case for a `data` slot's `delta`: the hit is the referencing instruction itself and the global address
+is computed at runtime from `xx`, so there is no `delta` to begin with.
+
+The generated header also defines `constexpr <array>Count`, so a plain `#include` is enough.
+
+When a signature cannot be extended to uniqueness (several function bodies are byte-identical and differ only in a wildcarded `disp32`), disambiguate with **AOB conjunction** — there is no "Nth ascending hit" index anymore (that ordering changes when the game is rebuilt and cannot be trusted).
+
+Two forms:
+
+**vices (which call points where)**: candidates differ only in which function they call. Each constraint is `{ callIndex, calleeAob }`:
+
+`calleeAob` needs no hand-writing: `python tools/aobgen.py vice --exe <exe> --rva <target RVA> --emit-cpp` lists every direct call in the body with its `callIndex` and the callee AOB, ready to paste as a `HookViceAob` array.
+
+Count the `callIndex`-th **direct call rel32 (E8)** in the candidate's body, resolve its callee, and compare `calleeAob` there. Call ordinal is far more stable across versions than a byte offset — this is the main use.
+
+`callIndex` is only a hint: when that ordinal misses, every call in the same window is scanned and any target matching `calleeAob` counts — optimizations shift the ordinal, but "which function is called" does not.
+
+```cpp
+// e.g. the 1st direct call in the function must land at the start of Foo
+constexpr char kAob_Main[]  = "48 83 EC 28 8B 15 ?? ?? ?? ?? ...";     // main AOB (plain pattern)
+constexpr char kAob_Foo[]   = "48 89 5C 24 08 48 89 74 24 10 57 ...";   // callee prologue
+constexpr HookViceAob kVices[] = { { 1, kAob_Foo } };
+constexpr HookInfo kMyFunc = HookRva(0x100DF0, kAob_Main, nullptr, nullptr, kVices, 1);
+```
+
+**Bounds do not use `.pdata`**: on x64 the .pdata table only lists functions that need unwinding, so a leaf function may have no entry at all. The window is 512 bytes from the candidate, cut at consecutive `CC` (int3) padding — MSVC's inter-function separator. Multiple constraints must **all** hold.
+
+**Only direct call (E8) is supported**: `FF 15` indirect calls and `lea` do not participate. Thunks without a direct call cannot use vice.
+
+> AOBs use `|` to split segments; each segment holds **at most one** `xx xx xx xx` (disp32) and that group **must end the segment**. If the conjunction finds no match it returns `nullptr` and logs (candidates examined plus anchor/string validation). You can also call `ResolveAobGlobal` / `ResolveAobVice` directly to get the raw address..
 
 **RIP-relative addressing-specific syntax**: used for `ResolveDataByAob` (see §5.4); it adds two rules on top of the ordinary syntax:
 
@@ -356,7 +484,7 @@ It is recommended to use the `HookInfo` struct to define your hook target. It pa
 
 ```cpp
 // Form A: RVA as the primary path, with an AOB fallback
-constexpr HookInfo kMyFunc = HookRva(0x64B400, "48 89 5C 24 ?? 57 48 83 EC 20");
+constexpr HookInfo kMyFunc = HookRva(0x64B020, "48 89 5C 24 ?? 57 48 83 EC 20");
 
 // Form B: symbol name as the primary path, with an AOB fallback
 constexpr HookInfo kMyFuncByName = HookName(
@@ -370,8 +498,40 @@ void* target = ResolveByHookInfo(api, kHookImageGameCoreXP2, kMyFunc);
 
 **How it works**:
 
-1. **PdataMatch first**: the Loader takes the old RVA or symbol name and uses the embedded unwind-table signature, prologue hash and monotonic chain to perform cross-version alignment, recovering the current address.
-2. **Downgrade on failure**: if alignment cannot be confirmed, `ResolveByHookInfo` automatically falls back to AOB signature scanning (underneath it is the same `ResolveByPattern`, and it honors `HookInfo.index`).
+1. **SymbolMatch first**: the Loader takes the old RVA or symbol name and uses the embedded unwind-table signature, prologue hash and monotonic chain to perform cross-version alignment, recovering the current address.
+2. **Downgrade on failure**: if alignment cannot be confirmed, `ResolveByHookInfo` automatically falls back to AOB signature scanning (same `ResolveByPattern` underneath): a unique AOB hits directly; on multiple hits it disambiguates by `strings` / `vices` conjunction.
+
+> **Both AOBs above came from the tool.** Get yours the same way rather than copying a run of bytes out of a disassembly view — run:
+>
+> ```text
+> python tools/aobgen.py site --exe <exe> --rva 0x64B020
+> ```
+>
+> and put the `aob` into `HookRva` (`delta` is for reverse arithmetic; `index` is diagnostic only and does not go into `HookInfo`). For a whole table add `--emit-cpp`. Symbol names
+> work the same way: confirm them with `tools\rva_to_symbol.exe -dx11 symbol <name>` (`symbol` mode matches exactly
+> first, then by name without the parameter list, and only accepts a unique hit), or cross-check an RVA against a name
+> with `check` mode.
+
+**Disambiguation order (progressive filtering, not one-of-many)**: main path (RVA / symbol / vtable) → main AOB (a unique hit passes through) → if targetAob is set, intersect it with the candidates → if vices are set, every constraint must hold → if strings are set, the candidate must reference all of them. An omitted criterion is skipped; the first survivor wins.
+
+**targetAob (reference AOB)**: use this when the target function has no good signature of its own, but the place that **references** it does. The hit is not the function but the instruction referencing it; resolving the `disp32` yields the function address:
+
+```cpp
+// Some lea rdx, [rip+disp] references the target: write the disp32 position as xx
+constexpr HookInfo kMyFunc = HookRva(0, nullptr, kAob_CallSite);
+```
+
+Syntax matches `ResolveDataByAob`: `|` sections, and `xx xx xx xx` must be one group at a section end. When given together with `aob`, **targetAob wins**. The decoded address passes a sanity check first (inside the image, past the PE headers, first byte not 0x00/0xCC/0x90 padding); a failure counts as unresolved.
+
+**strings (which strings it references)**: use this when candidates differ only in the strings they reference. Give a set of string literals; Loader queries the symbol DB with **each candidate's own RVA** for the strings that function references, and the candidate must reference every one of them:
+
+```cpp
+constexpr const char* kMyStrings[] = { "RULESET", "RULESET_NAME" };
+constexpr HookInfo kMyFunc = HookRva(0x100DF0, kAob_Main,
+    nullptr, nullptr, nullptr, 0, kMyStrings, 2);
+```
+
+This requires **that RVA to be aligned with the symbol DB** (Loader does no old→new mapping). Candidates without a string record are skipped, never guessed.
 
 ### 5.3 Exe Domain Dual-Version Adaptation: `HookInfoExe`
 
@@ -380,14 +540,23 @@ Civilization 6 has two independent builds, DX11 (`CivilizationVI.exe`) and DX12 
 ```cpp
 // Configure the corresponding RVA and AOB for DX11 and DX12 separately:
 constexpr HookInfoExe kExeLoadDLL = {
-    HookRva(0xF8510, "48 81 EC 48 02 00 00 48 83 3D ?? ?? ?? ?? 00"),  // DX11 configuration
-    HookRva(0xF8850, "48 81 EC 48 02 00 00 48 83 3D ?? ?? ?? ?? 00")   // DX12 configuration
+    HookRva(0xF7CD0, "48 81 EC 48 02 00 00 48 83 3D ?? ?? ?? ?? 00"),  // DX11 configuration
+    HookRva(0xF8690, "48 81 EC 48 02 00 00 48 83 3D ?? ?? ?? ?? 00")   // DX12 configuration
 };
 
 // Automatically resolve the matching configuration for the current process (DX11 or DX12):
 void* target = ResolveByHookInfoExe(api, kExeLoadDLL);
 ```
 `ResolveByHookInfoExe` probes the exe image of the current process and selects the matching branch; the plugin does not need to write that judgement itself.
+
+> Generate the two AOBs against the two exes separately (the same code often differs between builds):
+>
+> ```text
+> python tools/aobgen.py site --exe <Win64Steam\CivilizationVI.exe> --rva 0xF7CD0
+> python tools/aobgen.py site --exe <Win64Steam\CivilizationVI_DX12.exe> --rva 0xF8690
+> ```
+>
+> To find out whether one AOB can serve both builds, ask `check --cross`; do not compare bytes by eye.
 
 ### 5.4 Locating Global Data and Singleton Slots: `ResolveDataByAob` (RIP-relative addressing)
 
@@ -406,6 +575,17 @@ if (slot) {
 }
 ```
 It reads the relative displacement inside the instruction, so it is immune to changes of the `.data` section base address or layout.
+
+> **Data-slot AOBs are generated too** — `xx` must be exactly four tokens, all in the same segment, and the segment boundaries
+> have to land on whole instructions. Get one position wrong and resolution fails at runtime:
+>
+> ```text
+> # give it the address of that global; the tool finds which RIP-relative instruction references it
+> python tools/aobgen.py data --exe <exe> --slot m_VertexSizes=0x2D03C40
+> ```
+>
+> The tool resolves it back as a check: the computed address must equal the one you gave, otherwise it prints `!!` with the
+> reason. Repeat `--slot` for several slots at once.
 
 ### 5.5 Virtual Function Slot Symbol Addressing: `ResolveByVTable` / `HookVTable`
 
@@ -457,7 +637,7 @@ The capture write happens **before** the target function is called, so what you 
 
 ### 5.7 Availability Check (Optional): `GetSymbolDbState`
 
-The forms in the previous sections already handle version differences automatically — if the primary path of `HookInfo` fails it falls back to AOB, and `ResolveByName` / `ResolveByRva` are also corrected through `PdataMatch`. **The vast majority of plugins do not need to care about this section**; just write as in §5.2.
+The forms in the previous sections already handle version differences automatically — if the primary path of `HookInfo` fails it falls back to AOB, and `ResolveByName` / `ResolveByRva` are also corrected through `SymbolMatch`. **The vast majority of plugins do not need to care about this section**; just write as in §5.2.
 
 The two interfaces introduced in this section provide a **state snapshot**: they tell you how much of the embedded symbol DB matches the current image. This is useful in two scenarios:
 
@@ -505,12 +685,19 @@ Meaning of each state:
 
 The repository ships `tools/rva_to_symbol.exe` (single file, the symbol table is embedded at compile time, no Rust environment needed):
 This tool takes an RVA and returns the corresponding symbol from the symbol DB embedded in the Loader.
-**Note: decompilation cannot recover all symbols, so it is normal for a symbol name to be inconsistent with what the function actually does. As long as each RVA has a unique corresponding symbol, that is enough; this symbol DB will most likely never be updated again in the future, so wrong symbols carry no risk of resolution errors (except for official updates). Of course, if you think wrong symbols would make reading difficult, you can also just use the RVA.**
+**Note: decompilation cannot recover all symbols, so it is normal for a symbol name to be inconsistent with what the function actually does. As long as each RVA has a unique corresponding symbol, that is enough, so a wrong symbol carries no risk of resolution errors (except after an official update). Of course, if you think wrong symbols would make reading difficult, you can also just use the RVA.**
+
+> **The symbol table tracks the game version.** This repository's `tools/rva_to_symbol.exe` is aligned with the current
+> `CivilizationVI.exe` / `CivilizationVI_DX12.exe` / `GameCore_XP2_FinalRelease.dll`. **After a game update it must be
+> regenerated and copied over**, otherwise every RVA it reports is off. Regeneration happens in the Civ6DllLoader
+> repository: `python tools/gen_rva_map.py` then `tools\rva_to_symbol\build.bat` (one shot, build and install), then copy
+> the exe into this repository's `tools/`. To tell whether it is stale, `check` a function you know: a mismatch means it
+> is time to refresh.
 
 ```text
 tools\rva_to_symbol.exe -gamecore 0x5BDAC0
-tools\rva_to_symbol.exe -dx11 0x4D0D70
-tools\rva_to_symbol.exe -dx12 0x37AB0 0x37DE0
+tools\rva_to_symbol.exe -dx11 0x4CC640
+tools\rva_to_symbol.exe -dx12 0x37B30 0x37E60
 tools\rva_to_symbol.exe --list
 ```
 
@@ -521,10 +708,38 @@ tools\rva_to_symbol.exe --list
 | `-dx12` | `CivilizationVI_DX12.exe` | `kHookImageExeDx12` |
 
 **The input is an RVA, not an absolute address**. When what you have in IDA/x64dbg is an absolute address, subtract the image base `0x140000000` first:
-`0x1404D0D70 - 0x140000000 = 0x4D0D70`. The RVA spaces of the three images are mutually exclusive, so the selector must be given explicitly —
+`0x1404CC640 - 0x140000000 = 0x4CC640`. The RVA spaces of the three images are mutually exclusive, so the selector must be given explicitly —
 the tool will not give you a "default image".
 
-The output always has four columns: `kind` / `demangled` / `mangled` / `vtable_xrefs`, and you can also use something like `--demangled` to get only one column;
+#### Three query modes
+
+| Mode | Invocation | Purpose |
+|---|---|---|
+| `rva` (default) | `-dx11 0x4CC640` | RVA → symbol info |
+| `symbol` | `-dx11 symbol AppLuaModdingLibrary::lEnableMod` | symbol name → RVA |
+| `check` | `-dx11 check 0x4CC640:AppLuaModdingLibrary::lEnableMod` | verify an RVA and a name correspond |
+
+`symbol` matches exactly first; on a miss it retries with the signature stripped (`Foo::Bar(int)` → `Foo::Bar`)
+and only accepts an unambiguous result. When a name maps to several addresses (template instantiations, overloads,
+byte-identical siblings) every RVA is listed so you can pick.
+
+`check` is the most useful one when writing a `HookName`: hand it the RVA and the name you are about to write, and it
+looks the pair up in both directions. It prints `OK` on a match, or `!!` plus the RVA the name **actually** maps to:
+
+```text
+> tools\rva_to_symbol.exe -dx11 check 0x4CC640:AppLuaModdingLibrary::lEnableMod
+OK  0x4CC640  AppLuaModdingLibrary::lEnableMod
+
+> tools\rva_to_symbol.exe -dx11 check 0x4CC640:GameCore::LoadDLL
+!!   0x4CC640  AppLuaModdingLibrary::lEnableMod
+      symbol GameCore::LoadDLL actually lives at: 0xF7CD0
+```
+
+`symbol` / `check` are also accepted as `name` / `verify`. `check` exits 0 when everything matches, 1 otherwise.
+
+#### Output and limits
+
+The `rva` mode always has four columns: `kind` / `demangled` / `mangled` / `vtable_xrefs`, and you can also use something like `--demangled` to get only one column;
 if nothing is found it prints `0x...: not found` (exit code 1). Typical usage:
 
 ```text
@@ -532,15 +747,15 @@ if nothing is found it prints `0x...: not found` (exit code 1). Typical usage:
 tools\rva_to_symbol.exe -gamecore 0x5BDAC0 --demangled
 #   -> GameCore::Lua::Utility::RegisterScriptData
 
-# pRegister for dx11 (the engine entry point that registers the Modding script library):
-tools\rva_to_symbol.exe -dx11 0x4D0D70 --demangled
-#   -> AppLuaModdingLibrary::pRegister
+# lEnableMod for dx11 (an exported wrapper of AppLuaModdingLibrary):
+tools\rva_to_symbol.exe -dx11 0x4CC640 --demangled
+#   -> AppLuaModdingLibrary::lEnableMod
 
 # Look up several RVAs at once:
-tools\rva_to_symbol.exe -dx12 0x37AB0 0x37DE0 --demangled
+tools\rva_to_symbol.exe -dx12 0x37B30 0x37E60 --demangled
 ```
 
-Once you have the symbol name, write it as `HookName("GameCore::…")` per §5.2 and leave cross-version correction to `PdataMatch`; prefer the demangled symbol, since that is what achieves readability, and it is recommended to write the RVA in a comment for later verification.
+Once you have the symbol name, write it as `HookName("GameCore::…")` per §5.2 and leave cross-version correction to `SymbolMatch`; prefer the demangled symbol, since that is what achieves readability, and it is recommended to write the RVA in a comment for later verification.
 
 > Symbol names come from the IDA symbol library and are a snapshot of **one particular analysis**, not an official game export. DX12's IDB symbol coverage is sparser than DX11's.
 
@@ -598,7 +813,7 @@ Conversely, as long as the target function **may be hooked by another plugin**, 
 
 | Purpose | Recommended means |
 |---|---|
-| cross-version locating | the symbol-name primary path of `HookInfo` (`PdataMatch` alignment of the Loader) |
+| cross-version locating | the symbol-name primary path of `HookInfo` (`SymbolMatch` alignment of the Loader) |
 | fallback | an AOB signature, and you must confirm it hits **uniquely within the current IDB** |
 | confirm the target is "alive" | do a lightweight runtime self-check after the call (return value range, null pointer, enum validity) |
 | judge whether the symbol DB is available | `GetSymbolDbState` (see §5.7), which gives **global state** rather than single-point byte comparison |
@@ -690,7 +905,7 @@ if (s_patchTarget) {
 2. **A site that is already hooked cannot be patched.** The Loader forbids this combination in both directions (MinHook rewrites the target prologue, and both sides keeping their own copy of the "original bytes" is bound to overwrite each other): if there is a hook inside the target's 32-byte leading window → `Patch` is rejected; conversely, if a range already carries a patch → `InstallHook` is rejected. To change an already hooked function, implement it inside the detour.
 3. **Different plugins can stack patches.** Each target maintains an owner stack in application order, and each layer stores the bytes "as they were before it wrote". Therefore `Unpatch` restores the state you saw when you applied your patch, and will not clobber a patch someone else applied later.
 4. **Design on the basis of "effective and never restored".** Treat the patch as continuously effective for the lifetime of the process; do not revoke it on unload or when the match changes. The Loader itself performs no automatic rollback.
-5. **If a hook can do the job, do not patch.** A byte patch is bound to the game version you copied it from; after an update, once the instruction at that place changes, what you write becomes garbage. `InstallHook` uses dual `PdataMatch` + AOB address resolution and can follow updates.
+5. **If a hook can do the job, do not patch.** A byte patch is bound to the game version you copied it from; after an update, once the instruction at that place changes, what you write becomes garbage. `InstallHook` uses dual `SymbolMatch` + AOB address resolution and can follow updates.
 6. **Use function prologue validation with caution.** See §5.9: a function entry gets rewritten by a hook into `E9 xx xx xx xx`, at which point "comparing the original entry bytes" necessarily fails, and the failure cause cannot be distinguished from "the game was updated". Unless you are sure that no one else hooks that function, do not use it as a resolution criterion.
 
 **Use `Unpatch` with caution.** Its legitimate scenario is dynamically toggling a change at runtime (for example a config option shipped with the plugin that must take effect immediately). Before using it, note:
@@ -1333,7 +1548,7 @@ This is also the recommended practice — only one image is running, so you neve
 **A: You triggered the compile-time gate protection.** Your plugin defines `CIV6_PLUGIN_GLOBAL`, but these interfaces are GameCore gameplay-exclusive interfaces (their lifetime is bounded by match creation/destruction; calling them from a resident plugin causes null-pointer or illegal access). If it really is a gameplay-logic plugin, it should be turned into a GameCore plugin (define `CIV6_PLUGIN_GAMECORE` and put it in the `Plugins/GameCore/` directory).
 
 ### Q: Do plugins need to be recompiled and released after a game update?
-**A: Usually not.** The Loader has built-in cross-version correction (`PdataMatch`); if the plugin uses the `HookInfo`, `ResolveByHookInfo` or `ResolveByName` style recommended in Section 5, the old RVA or symbol name is automatically corrected to the new address after an update. If resolution fails, check the warnings in `Documents/My Games/Sid Meier's Civilization VI/Logs/Civ6DllLoader_Loader.log`.
+**A: Usually not.** The Loader has built-in cross-version correction (`SymbolMatch`); if the plugin uses the `HookInfo`, `ResolveByHookInfo` or `ResolveByName` style recommended in Section 5, the old RVA or symbol name is automatically corrected to the new address after an update. If resolution fails, check the warnings in `Documents/My Games/Sid Meier's Civilization VI/Logs/Civ6DllLoader_Loader.log`.
 
 ### Q: Is there any cleanup to do in `OnUnload`?
 **A: No, keep it an empty implementation or simply do not export it.** The Loader reclaims hooks, parameter captures and message subscriptions automatically; when leaving a match or reloading, the whole GameCore module is fully released by the engine. See the lifecycle description in §3.
@@ -1354,7 +1569,7 @@ Note: whether or not you write `<ImportFiles>` in `.modinfo` **has no effect** o
 ## Appendix A: Complete HookAPI Interface Table
 
 `HookAPI` is the function pointer table on the plugin side, filled in by `HookAPI_Resolve(ctx)` in `OnLoad` by name; every cell is either a valid function address or `nullptr`.
-All 80 entries are listed below, grouped by purpose.
+All 81 entries are listed below, grouped by purpose.
 
 **General conventions**:
 - Every `void* L` parameter is a Lua state pointer and **must** be the value returned by `GetMainLuaState()`, or the `L` passed in by a callback (`ScriptGlobalsFn` / `GameEventPushFn` / `LuaMethodFunc`); passing `nullptr` is rejected and logged.
@@ -1367,9 +1582,9 @@ All 80 entries are listed below, grouped by purpose.
 |------|------|------|
 | `IsImageLoaded` | `bool(HookImageId)` | Whether that image is currently loaded. Used to tell whether GameCore is ready. |
 | `GetImageInfo` | `bool(HookImageId, HookImageInfo*)` | Get the image base address and size. Set `outInfo->structSize` to `sizeof(HookImageInfo)` before calling. |
-| `ResolveByRva` | `void*(HookImageId, uintptr_t rva, size_t span)` | Resolve by the **old-version RVA**, automatically corrected to the current version through `PdataMatch`. `span` is the number of bytes required to be readable, default 1. When the symbol DB has no such image, no correction is done and it is resolved directly by the original value (see §5.7). |
+| `ResolveByRva` | `void*(HookImageId, uintptr_t rva)` | Resolve by the **old-version RVA**, automatically corrected to the current version through `SymbolMatch`. When the symbol DB has no such image, no correction is done and it is resolved directly by the original value (see §5.7). |
 | `ResolveByName` | `void*(HookImageId, const char*)` | Resolve by symbol name (both demangled friendly names and MSVC decorated names are supported), also going through cross-version correction. |
-| `ResolveByRvaEx` | `void*(HookImageId, uintptr_t rva, size_t span, HookImageSection)` | Raw RVA **without** correction; the section can be specified. Use only when you have already worked out the current-version coordinate yourself. |
+| `ResolveByRvaEx` | `void*(HookImageId, uintptr_t rva, HookImageSection)` | Raw RVA **without** correction; the section can be specified. Use only when you have already worked out the current-version coordinate yourself. |
 | `ResolveByPattern` | `void*(HookImageId, const char* pattern, HookImageSection, uint32_t index)` | AOB signature search (syntax in §5.1), returns the `index`-th ascending hit within the specified section (1-based; passing 0 is treated as 1). |
 | `ResolveByVTable` | `void*(HookImageId, const char* vtableSymbol, uint32_t index)` | Resolve a virtual function address by vtable symbol name + slot number (0-based). |
 | `GetSymbolDbState` | `HookApiSymbolDbState(HookImageId)` | A snapshot of the match state between the symbol DB and the image. Optional, used to distinguish "the function does not exist" from "the symbol DB is unavailable", see §5.7. |
@@ -1606,9 +1821,7 @@ api->LocDestroy(loc);
 |------|------|------|
 | `GetPlayer` ✱ | `void*(int playerId)` | Get the player object pointer. Returns nullptr before the match starts. |
 | `MakeHash` | `uint32_t(const char*)` | CRC32 that is bit-for-bit identical to the engine's `GameCore::Utilities::MakeHash`. **Purely local computation**, usable before a match and after a reload. |
-| `Log` | `void(const char* fmt, ...)` | Write to `Civ6DllLoader_Loader.log`. |
-
-```cpp
+| `ModifierSubjects` / `ModifierEffectDesc::subjects[]` | struct | A custom Effect declares which interfaces it wants; the Loader performs the conversion. Fill 16-byte interface GUIDs into `desc.subjects[]` (up to 8) at registration; before entering `Apply` the Loader runs `QueryInterface` for each one. The callback is `Apply(void* self, const ModifierSubjects* subjects, int run)`; `subjects->values[i]` corresponds to `desc.subjects[i]`, and `iface == nullptr` means the subject does not answer that interface (e.g. an object mounted on `TraitModifiers` has no `IPlotInterface`). **No QI in plugin code**; call slots through the `IPlotInterface` / `IPlayerInterface` classes in `Civ6SDK/GameCore/Effects/Interfaces.h`. |
 uint32_t h = api->MakeHash("QUEST_SEND_TRADE_ROUTE");   // identical to the engine's internal hash
 api->Log("hash of quest = 0x%08X", h);
 ```
@@ -1631,17 +1844,17 @@ inline bool HookAPI_RequireAll(const HookAPI* api, M... members);
 | Helper in the header | Description |
 |--------------------|------|
 | `HookContext_IsCompatible(ctx)` | Check whether the Loader and the plugin are from the same build (compares `structSize` + `apiVersion`). Call it at the start of `OnLoad`; if it returns 0, `return 0` to make loading fail. |
-| `HookAPI_Resolve(ctx)` | Resolve the 80 entries by name into a table private to this module, and return its pointer. Idempotent; multiple `.cpp` files of the same plugin share the same one. |
+| `HookAPI_Resolve(ctx)` | Resolve the 81 entries by name into a table private to this module, and return its pointer. Idempotent; multiple `.cpp` files of the same plugin share the same one. |
 | `HookAPI_RequireAll(api, &HookAPI::A, &HookAPI::B)` | Check whether the specified entries all resolved successfully. List only the ones you use; a missing item returns false, for a graceful exit. |
 | `ResolveByName<T>(api, image, name)` | A return-type cast wrapper around `ResolveByName`. |
-| `ResolveByRva<T>(api, image, rva, span)` | Same as above. |
-| `ResolveByRvaEx<T>(api, image, rva, section, span)` | Same as above. |
+| `ResolveByRva<T>(api, image, rva)` | Same as above. |
+| `ResolveByRvaEx<T>(api, image, rva, section)` | Same as above. |
 | `ResolveByPattern<T>(api, image, pattern, section, index)` | Same as above, `index` defaults to 1. |
 | `ResolveByVTable<T>(api, image, sym, index)` | Same as above. |
 | `InstallHook(api, target, detour, &orig)` | Saves you the manual `reinterpret_cast`. |
 | `HookRva` / `HookName` / `HookVTable` | `constexpr` factories that build a `HookInfo`. |
-| `ResolveByHookInfo(api, image, info, span)` | Resolve a `HookInfo` (automatically falls back to AOB when the primary path fails). |
-| `ResolveByHookInfoExe(api, infoExe, span)` | Detect DX11/DX12 automatically, then resolve. |
+| `ResolveByHookInfo(api, image, info)` | Resolve a `HookInfo` (automatically falls back to AOB when the primary path fails). |
+| `ResolveByHookInfoExe(api, infoExe)` | Detect DX11/DX12 automatically, then resolve. |
 | `ResolveDataByAob(api, image, aob, index)` | RIP-relative addressing, resolves out the global data slot. |
 
 ---
@@ -1704,3 +1917,143 @@ void OnMessage(const char* topic, const void* data, size_t len) {
 **Deployment**: put the compiled `MyGameplayPlugin.dll` into `MyMod/Binaries/Win64/Plugins/GameCore/`.
 
 **Verification**: after entering a match, open FireTuner and execute `print(MyMod.Version())`; it should output `MyMod v1.0`; at the same time `MyMod: loaded` should appear in `Civ6DllLoader_Loader.log`.
+
+---
+
+## 9. Calling Game Functions Directly with Civ6SDK (Advanced)
+
+Every earlier chapter is about hooking or extending Lua through HookAPI. If what you want is to **read and write game
+state directly from C++** — change a unit's hit points, enumerate a player's cities, attach a modifier, read an SQL
+definition — you do not have to reverse the symbols yourself. Use Civ6SDK.
+
+### 9.1 What it is
+
+`include/Civ6SDK/`: 146 headers that wrap roughly 1700 GameCore functions as C++ methods.
+
+```cpp
+#include "Civ6SDK/Core/Init.h"
+#include "Civ6SDK/GameCore/Entities/Unit.h"
+
+if (unit->CanAttack()) { ... }        // no address, no hook
+unit->SetDamage(50);
+```
+
+Internally each method is a cached `ResolveByName` call — **it installs no hooks and modifies no game code**.
+
+### 9.2 Three steps to integrate
+
+**1. Add two include paths at build time**
+
+```
+$(Civ6DllMods)\include
+$(Civ6DllMods)\recipes\GameCore\FourRing\dll     ← for HookAPI.h
+```
+
+**2. Initialize once in `OnLoad`**
+
+```cpp
+#include "Civ6SDK/Core/Init.h"
+
+extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
+    if (!HookContext_IsCompatible(ctx)) return 0;
+    HookAPI* api = HookAPI_Resolve(ctx);
+    if (!HookAPI_RequireAll(api, &HookAPI::Log, &HookAPI::ResolveByName)) return 0;
+
+    Civ6SDK::Init(api);      // ← this single line; every SDK method works afterwards
+    return 1;
+}
+```
+
+The SDK uses only `ResolveByName` and `Log`, so listing those two in `RequireAll` is enough.
+
+**3. Call away**
+
+```cpp
+auto* u = gameCore->GetUnit(unitId);
+if (!u) return;
+u->SetDamage(0);
+api->Log("unit now has %d hp", u->GetMaxDamage());
+```
+
+### 9.3 Three things you must know
+
+**1. A failed resolution does not crash; it returns a default**
+
+On resolution failure each method warns once and then returns `Ret{}` (0 / false / nullptr). When you need to tell
+"genuinely returned 0" from "did not resolve", use `TryInvoke`:
+
+```cpp
+if (auto hp = unit->GetMaxDamage().TryInvoke()) {
+    // hp has a value
+}
+```
+
+**2. Engine containers are not `std::vector`**
+
+```cpp
+std::vector<T, GameEffects::Memory::Allocator<T>>   // the engine's
+```
+
+The layout matches `std::vector`, but the **allocator differs**: receiving by value and then destructing releases
+with the wrong allocator and crashes. The SDK's counterpart is a read-only view:
+
+```cpp
+auto mods = modSystem->GetAllModifiersRaw();   // SretSpan<shared_ptr<IModifier>>
+for (auto& m : mods) { ... }                   // read-only; do not hold long term
+```
+
+The `Raw` suffix is the reminder: **the engine owns the lifetime; copy the elements if you need to keep them**.
+
+**3. Entities are views, not objects**
+
+`GameCore::Unit::Instance*` is a pointer obtained from inside the game — not something you can new/delete.
+These SDK classes have no constructors, no virtual functions and no `sizeof` dependency; they exist to read fields
+and call methods.
+
+### 9.4 Self-check: is this SDK still valid for this build
+
+Symbols drift when the game updates. One full self-test tells you:
+
+```cpp
+#include "Civ6SDK/SelfTest.h"
+
+Civ6SDK::Init(api);
+auto r = Civ6SDK::SelfTest::Run(api);
+api->Log("SDK: %llu/%llu resolved, %llu failed", r.resolved, r.total, r.failed);
+```
+
+The current build reports **3797 symbols, 0 failures**. If that number drops, the Loader's symbol database or version
+alignment needs attention (see `docs/ARCHITECTURE.md` §7 in Civ6DllLoader).
+
+Mind its boundary: **obtaining an address only proves the name is right and the image contains it; it does not prove
+the ABI**. Wrong parameter order or a wrong sret slot only shows up on a real call.
+
+### 9.5 How to find a function
+
+The SDK is organized by object, and the directory is the category:
+
+```
+GameCore/Entities/        Unit / Player / City / Plot / District / Game
+  Player/                  Culture / Diplomacy / Religion / Techs / Resources ...
+  City/                    BuildQueue / Buildings / Districts / Culture
+  AI/                      Tactical / CityBuild / Diplomatic / ValueManager
+GameCore/Managers/         the various managers
+GameCore/Lua/              the C++ backend of the Lua API (IPlot / IUnit / IPlayer ...)
+GameCore/Effects/          the full Modifier / Requirement set
+GameCore/Definitions/      SQL definition tables
+GameCore/Map/              map / river / territory / visibility
+GameCore/Namespace/Types.h enum ↔ string (139 overloads)
+```
+
+**To find the C++ counterpart of some Lua API, look in `GameCore/Lua/` first** — that group has the highest coverage
+(98%) and its method names largely mirror the Lua side.
+
+### 9.6 When not to use it
+
+- **Changing one behavior**: hooking that function directly is simpler; the SDK calls, it does not intercept
+- **Changing the Lua side**: use `PushLuaMethods` from §6.5; the SDK is unnecessary
+- **Needing exe-side (DX11/DX12) functions**: the SDK does not cover that; see `Civ6SDK/README.md` for why
+
+---
+
+
