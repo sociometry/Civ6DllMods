@@ -378,9 +378,21 @@ static bool dx12_InitExtendedArrays() {
     constexpr size_t kSpiBytes  = kArrayItems * 16 + kArrayItems * sizeof(uint32_t);
     constexpr size_t kTotal     = kPerList * 2 + kSpiBytes;
 
-    // 在 exe 镜像基址附近分配（disp32 可达窗口 = imagebase +- 2GB）。
-    // 步长 16MB，优先向下；exe 自身与系统 DLL 占用的区间会被 VirtualAlloc 拒绝。
-    const uint64_t exeBase = 0x140000000ULL;
+    // 在 exe 镜像基址附近分配（disp32 可达窗口 = 站点 rip +- 2GB）。
+    //
+    // 【基址必须运行期取，不能写死】Civ6 的 exe 目前 DllCharacteristics 不含
+    // DYNAMICBASE（实测 0x8120），所以恒加载在 0x140000000；但把这个常量写进代码
+    // 等于把"当前构建恰好没开 ASLR"当成契约 —— 一旦启用或换 shell，整个 disp32
+    // 窗口会整体偏移，而下面的 delta 复核仍按旧基准判断，会把窗口内的好地址误判
+    // 成窗口外（或反之），两种都是静默失效。GetImageInfo 是零成本的真值来源。
+    uint64_t exeBase = 0x140000000ULL;   // 兜底：拿不到映像信息时按 PE 默认基址
+    {
+        HookImageInfo info{};
+        info.structSize = sizeof(info);
+        if (g_api && g_api->GetImageInfo(g_exeImage, &info) && info.base) {
+            exeBase = (uint64_t)info.base;
+        }
+    }
     void* p = nullptr;
     for (int i = 1; i <= 96 && !p; i++) {
         const uint64_t cands[2] = {
@@ -398,12 +410,19 @@ static bool dx12_InitExtendedArrays() {
         return false;
     }
 
-    // 复核：必须落在相对 imagebase 的有符号 32 位范围内（disp32 可达）
+    // 复核：必须落在相对 imagebase 的有符号 32 位范围内（disp32 可达）。
+    //
+    // 真正的约束是「目标 - 站点指令地址」，而所有被改写的站点都在
+    // imagebase + 0x94xxxx ~ 0x97xxxx（+9.4~9.9MB）。用 imagebase 作基准会差
+    // 约 10MB，所以判据收到 1.5GB 而不是 2GB —— 留 512MB 余量同时覆盖
+    // 「站点偏移」与「数组自身 26MB」。扫描范围本身就是 ±1536MB，两者一致。
     uint8_t* base = (uint8_t*)p;
     const int64_t delta = (int64_t)base - (int64_t)exeBase;
-    if (delta != (int64_t)(int32_t)(uint32_t)delta) {
-        g_api->Log("[DX12] arrays 0x%llX outside +-2GB of imagebase (delta 0x%llX)",
-            (unsigned long long)(uint64_t)base, (unsigned long long)delta);
+    constexpr int64_t kDisp32Safe = 0x60000000LL;   // 1.5GB
+    if (delta < -kDisp32Safe || delta > kDisp32Safe) {
+        g_api->Log("[DX12] arrays 0x%llX outside +-1.5GB of imagebase 0x%llX (delta 0x%llX) —— 放弃",
+            (unsigned long long)(uint64_t)base, (unsigned long long)exeBase,
+            (unsigned long long)delta);
         VirtualFree(p, 0, MEM_RELEASE);
         return false;
     }

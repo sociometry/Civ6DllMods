@@ -118,6 +118,31 @@ static bool ResolveListBases() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// 在 2GB 以下分配扩展数组（确定性，不靠系统挑地址）
+// ---------------------------------------------------------------------------
+// 为什么必须 < 2GB：本模块的原地改写用 mov r64, imm32（sign-extended）与
+// mov r32,[idx*8+disp32]，两者都只能表达 32 位有符号目标。exe 在 0x140000000
+// （5.3GB），所以插件数组必须落在低 2GB 才写进指令。
+//
+// 【为什么不用 VirtualAlloc(NULL)】那由系统决定返回哪个地址：Windows 常从高区
+// 或随机位置给，能不能落进 2GB 全看运气。原实现连续试 128 次、每次都判
+// "p < 0x80000000"，全落高区就整个模块装不上（IB/VB/SPI 三个数组一起失效）。
+// 指定基址时 VirtualAlloc 只做两件事：能放下就返回该地址，放不下立刻返回 NULL
+// —— 于是可以从低到高确定性地找一个空档。
+static void* AllocBelow2GB(size_t size) {
+    constexpr uint64_t kLo   = 0x10000000ULL;   // 256MB：避开低地址的系统/堆区
+    constexpr uint64_t kHi   = 0x80000000ULL;   // 2GB：imm32/ disp32 的上限（不含）
+    constexpr uint64_t kStep = 0x1000000ULL;    // 16MB：大于最大的数组（7.5MB）
+    if (size == 0 || size >= kHi - kLo) return nullptr;
+    for (uint64_t cand = kLo; cand + size <= kHi; cand += kStep) {
+        void* p = VirtualAlloc((void*)cand, size,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) return p;
+    }
+    return nullptr;
+}
+
 static bool InitSPIExtendedArrays() {
     // m_cItems 是 u16（最大 65535），句柄空间 0x0000..0xFFFF，必须按 65536 项分配。
     // 【曾用 32768 导致崩溃】CreateShaderPackageInstance(0x9469C7) 拿到的句柄 0xC000
@@ -129,23 +154,17 @@ static bool InitSPIExtendedArrays() {
     const size_t kRefBytes = kItems * sizeof(uint32_t);                  // 0x40000
     const size_t kTotal = kResBytes + kRefBytes;                        // 0x140000
 
-    // 尽力分配在 2GB 以下（A/B 类补丁形式要求 sign-extended disp32/imm32 目标）
-    for (int i = 0; i < 128; i++) {
-        void* p = VirtualAlloc(NULL, kTotal, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!p) break;
-        if ((uint64_t)p < 0x80000000ULL) {
-            g_pSPIList_Resources = (FGXShaderPackageInstance*)p;
-            g_pSPIList_RefCount = (uint32_t*)((uint8_t*)p + kResBytes);
-            g_api->Log("[SPIPatch] extended arrays @ 0x%llX (ref 0x%llX)",
-                (unsigned long long)(uint64_t)g_pSPIList_Resources,
-                (unsigned long long)(uint64_t)g_pSPIList_RefCount);
-            return true;
-        }
-        VirtualFree(p, 0, MEM_RELEASE);
+    void* p = AllocBelow2GB(kTotal);
+    if (!p) {
+        g_api->Log("[UnlockModelLimit] Failed to allocate SPI extended arrays below 2GB");
+        return false;
     }
-
-    g_api->Log("[UnlockModelLimit] Failed to allocate SPI extended arrays below 2GB");
-    return false;
+    g_pSPIList_Resources = (FGXShaderPackageInstance*)p;
+    g_pSPIList_RefCount = (uint32_t*)((uint8_t*)p + kResBytes);
+    g_api->Log("[SPIPatch] extended arrays @ 0x%llX (ref 0x%llX)",
+        (unsigned long long)(uint64_t)g_pSPIList_Resources,
+        (unsigned long long)(uint64_t)g_pSPIList_RefCount);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -160,27 +179,22 @@ static bool InitIBVBExtendedArrays() {
     const size_t kPerList = kRefBytes + kResBytes + kExtBytes; // 0x3C0000
     const size_t kTotal = kPerList * 2;                        // 0x780000
 
-    for (int i = 0; i < 128; i++) {
-        void* p = VirtualAlloc(NULL, kTotal, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!p) break;
-        if ((uint64_t)p < 0x80000000ULL) {
-            uint8_t* base = (uint8_t*)p;
-            g_pIB_RefCount = (uint32_t*)base;
-            g_pIB_Resources = (void**)(base + kRefBytes);
-            g_pIB_ExtraData = (BufferExtraData*)(base + kRefBytes + kResBytes);
-            g_pVB_RefCount = (uint32_t*)(base + kPerList);
-            g_pVB_Resources = (void**)(base + kPerList + kRefBytes);
-            g_pVB_ExtraData = (BufferExtraData*)(base + kPerList + kRefBytes + kResBytes);
-            g_api->Log("[IBVBPatch] extended arrays @ 0x%llX / 0x%llX",
-                (unsigned long long)(uint64_t)g_pIB_Resources,
-                (unsigned long long)(uint64_t)g_pVB_Resources);
-            return true;
-        }
-        VirtualFree(p, 0, MEM_RELEASE);
+    void* p = AllocBelow2GB(kTotal);
+    if (!p) {
+        g_api->Log("[UnlockModelLimit] Failed to allocate IB/VB extended arrays below 2GB");
+        return false;
     }
-
-    g_api->Log("[UnlockModelLimit] Failed to allocate IB/VB extended arrays below 2GB");
-    return false;
+    uint8_t* base = (uint8_t*)p;
+    g_pIB_RefCount = (uint32_t*)base;
+    g_pIB_Resources = (void**)(base + kRefBytes);
+    g_pIB_ExtraData = (BufferExtraData*)(base + kRefBytes + kResBytes);
+    g_pVB_RefCount = (uint32_t*)(base + kPerList);
+    g_pVB_Resources = (void**)(base + kPerList + kRefBytes);
+    g_pVB_ExtraData = (BufferExtraData*)(base + kPerList + kRefBytes + kResBytes);
+    g_api->Log("[IBVBPatch] extended arrays @ 0x%llX / 0x%llX",
+        (unsigned long long)(uint64_t)g_pIB_Resources,
+        (unsigned long long)(uint64_t)g_pVB_Resources);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
