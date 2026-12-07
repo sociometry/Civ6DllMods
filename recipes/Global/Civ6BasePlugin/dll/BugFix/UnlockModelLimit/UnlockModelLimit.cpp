@@ -306,46 +306,33 @@ static bool EncodeAndApplySPIPatch(uint64_t addr, uint64_t target, bool isLea,
     return true;
 }
 
-// RVA 解析失败时的 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）（同 DX12 分支）。
+// ---------------------------------------------------------------------------
+// 站点定位：只用 RVA，不做 AOB 扫描
+// ---------------------------------------------------------------------------
+// 表里的 rva 是**该变体自己**的坐标（DX11 用 _Dx11_Sites.h、DX12 用 _Dx12_Sites.h），
+// 且多数是函数内偏移。ResolveByRva 的慢路径会「找到包含该 RVA 的旧函数 → 映射到
+// 新函数 → 补同样偏移」，正好覆盖这种跨版本场景。
 //
-// 只按站点自己的函数体内 AOB 定位，再 +delta 落到站点（delta 是函数内偏移，整体平移下不变）。
-// 引用型锚定（targetAob）已删除 —— 那类「唯一调用指令」在容器里是 vices 已经记录的关系，
-// 属于匹配阶段的事，不该由插件再手写一份。
-// AOB 定位原语：不做缓存，直接扫当前映像。
-static uint64_t SiteFallbackScan(uintptr_t rva) {
-#if DX11_HAS_SITE_AOB
-    for (const auto& site : kDx11SiteAobs) {
-        if (site.rva != rva) continue;
-        void* hit = nullptr;
-        if (site.aob && *site.aob) {
-            hit = g_api->ResolveByPattern(g_exeImage, site.aob, kSectionText, 1);
-        }
-        if (!hit) return 0;
-        g_api->Log("UnlockModelLimit: RVA 0x%X 失效，AOB 定位到 0x%llX",
-            (unsigned)rva, (unsigned long long)(uint64_t)hit);
-        return (uint64_t)hit + site.delta;
-    }
-#endif
-    return 0;
+// 不再扫特征码：定位与消歧（含 vices / 字符串 / 调用图）都在 Loader 的匹配阶段做完，
+// 建表时对每条映射做过字节确认。插件再扫一遍既是同义反复，也会把「映射确实失效」
+// 掩盖成「AOB 又碰巧命中了」。
+static uint64_t ResolveSiteByRva(uintptr_t rva) {
+    const uint64_t a = ResolveExe(rva);
+    return a;
 }
 
 // ---------------------------------------------------------------------------
-// 站点地址缓存 —— 【必须在任何补丁之前填满】
-//
-// 为什么：AOB 扫描是扫【当前内存里的 .text】。而 ApplySPIRedirectPatches 是
-// 按地址升序打补丁的，自己的补丁会把后面要匹配的字节改掉：
-//
-//   原始 .text   "48 8D 0D ?? ?? ?? ?? 48 8D 0C 81" -> 4 处
-//                  0x940482 AddRefIB / 0x9404d2 AddRefSPI
-//                  0x9405C2 (Texture) / 0x940572 AddRefVB
-//   patch 掉 IB 后 -> 3 处
-//   patch 掉 SPI 后 -> 2 处      ← AddRefVB 要的是 index=4，越界 -> 返回 0
-//
-// 结果就是 AddRefVB / LockDynamicVB 静默漏打，读侧仍然指向引擎原数组，
-// 运行时拿到 NULL -> d3d11 访问违例。
-//
-// 所以：先把 51 个站点全部解析到 g_siteAddr，之后再动任何一个字节。
+// 站点地址缓存 —— 【必须在任何补丁之前全部解析成功】
 // ---------------------------------------------------------------------------
+// 两个作用：
+//
+// ① 一次解析、全表校验。任何一项解析不出来就整体不装补丁（见 PreResolveSites 的
+//    返回值和 Install 处的门）。半装状态下有些引用点被重定向、有些还指向引擎原数组，
+//    运行时拿到 NULL 句柄 → d3d11 访问违例，比完全不启用更难排查。
+//
+// ② 顺序保护。补丁本身会改写 .text，若「边解析边打补丁」，后面的站点可能读到已被
+//    改写过的字节。现在虽然不再扫特征码（RVA 解析不读目标字节），但 Bytes 校验
+//    （ResolveSite 的 kExpect）仍会读，所以仍要求先把全表解析完再动手。
 static uint64_t g_siteAddr[kDx11SiteCount];
 static bool     g_siteReady = false;
 
@@ -358,35 +345,25 @@ static const Dx11SiteAob* FindSite(uintptr_t rva) {
     return nullptr;
 }
 
-// 把 51 个站点一次性解析好（主路径 ResolveByRva；失败才扫 AOB）。
-static void PreResolveSites() {
-#if DX11_HAS_SITE_AOB
-    size_t rvaOk = 0, aobOk = 0, miss = 0;
+// 解析全部站点。返回 false = 有站点解析不出来（调用方必须整体放弃）。
+static bool PreResolveSites() {
+    size_t ok = 0, miss = 0;
     for (size_t i = 0; i < kDx11SiteCount; ++i) {
         const uintptr_t rva = kDx11SiteAobs[i].rva;
-        uint64_t a = ResolveExe(rva);
-        if (a) { ++rvaOk; }
-        else {
-            a = SiteFallbackScan(rva);
-            if (a) ++aobOk; else ++miss;
-        }
+        const uint64_t a = ResolveSiteByRva(rva);
         g_siteAddr[i] = a;
+        if (a) { ++ok; } else {
+            ++miss;
+            g_api->Log("[SiteTable] MISSING 0x%X (%s)", (unsigned)rva, kDx11SiteAobs[i].name);
+        }
     }
     g_siteReady = true;
-    g_api->Log("[SiteTable] pre-resolved %zu sites: rva=%zu aob=%zu miss=%zu",
-        kDx11SiteCount, rvaOk, aobOk, miss);
-    if (miss != 0) {
-        for (size_t i = 0; i < kDx11SiteCount; ++i) {
-            if (!g_siteAddr[i]) {
-                g_api->Log("[SiteTable]   MISSING 0x%X (%s)",
-                    (unsigned)kDx11SiteAobs[i].rva, kDx11SiteAobs[i].name);
-            }
-        }
-    }
-#endif
+    g_api->Log("[SiteTable] pre-resolved %zu/%zu sites (miss=%zu)",
+        ok, kDx11SiteCount, miss);
+    return miss == 0;
 }
 
-// 查缓存；缓存没建（理论不会发生）就退回现扫。
+// 查缓存。缓存没建或该 rva 不在表里都返回 0（fail-closed）。
 static uint64_t SiteFallback(uintptr_t rva) {
 #if DX11_HAS_SITE_AOB
     if (g_siteReady) {
@@ -396,7 +373,7 @@ static uint64_t SiteFallback(uintptr_t rva) {
         return g_siteAddr[idx];
     }
 #endif
-    return SiteFallbackScan(rva);
+    return 0;
 }
 
 // SPI 补丁点包装：先用 ResolveExe 解析 RVA；解析失败 Log 并跳过该点。
@@ -1110,7 +1087,13 @@ void UnlockModelLimit_Init(HookAPI* api) {
     // 把后面站点要匹配的字节改掉，导致后打的站点 AOB 命中数变少、index 越界，
     // 最终静默漏打（AddRefVB / LockDynamicVB 就是这么漏的，读侧拿 NULL 崩在 d3d11）。
     // -------------------------------------------------------------------
-    PreResolveSites();
+    // 全表解析成功才动手。任一站点解析不出来就整体放弃 —— 半装会导致
+    // 「有些引用点被重定向、有些还指向引擎原数组」，运行时拿到 NULL 句柄，
+    // 表现为 d3d11 访问违例，比完全不启用更难排查。
+    if (!PreResolveSites()) {
+        g_api->Log("%s", "UnlockModelLimit: 站点表不完整，整体停用（不做任何补丁）");
+        return;
+    }
 
     ApplySPIRedirectPatches();
     ApplyIBVBBasePatches();

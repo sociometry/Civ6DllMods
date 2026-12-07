@@ -23,7 +23,8 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 			&HookAPI::IsImageLoaded,
 			&HookAPI::GetImageInfo,        // HookCurrentExeImage() 内部使用
 			&HookAPI::ResolveByRva,
-			&HookAPI::ResolveByPattern,    // UnlockModelLimit 的站点表需要（跨变体寻址 + 顺序保护，见 AGENTS §三）
+			// ResolveByPattern 不再要求：函数站点全部走 RVA 解析，AOB 只留给数据槽
+			// （且数据槽走的是 ResolveDataByAob，不在这份必需清单里）。
 			&HookAPI::InstallHook,
 			&HookAPI::Patch,
 			&HookAPI::Unpatch)) {

@@ -449,31 +449,10 @@ static bool dx12_InitExtendedArrays() {
 // RVA 解析失败时的 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）：从生成表里找同 rva 的站点，用指令级特征码重新定位。
 // 命中后加上 delta（调用侧 rva 与指令起点的差）还原到原来的操作位置。
 // 表不存在或未命中返回 0，调用方按原有失败路径处理（fail-closed）。
-static uint64_t dx12_SiteFallback(uintptr_t rva, const char* name) {
-#if DX12_HAS_SITE_AOB
-    for (const auto& site : kDx12SiteAobs) {
-        if (site.rva != rva) continue;
-        void* hit = nullptr;
-        if (site.aob && *site.aob) {
-            hit = g_api->ResolveByPattern(g_exeImage, site.aob, kSectionText,
-                site.index ? site.index : 1);
-        }
-        if (!hit) return 0;
-        g_api->Log("[DX12] %s: RVA 0x%X 失效，AOB 定位到 0x%llX", name,
-            (unsigned)rva, (unsigned long long)(uint64_t)hit);
-        return (uint64_t)hit + site.delta;
-    }
-#else
-    (void)name;
-#endif
-    return 0;
-}
-
 // 返回 true = 补丁已写入；false = 该站点未处理（会打印原因）。
 static bool dx12_PatchRvaDisp(uint64_t rva, uint64_t oldTarget, uint64_t newTarget,
                               const char* name) {
     uint64_t addr = ResolveExe(rva);
-    if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
         return false;
@@ -555,7 +534,6 @@ static bool dx12_PatchRvaDisp(uint64_t rva, uint64_t oldTarget, uint64_t newTarg
 //   mov r32, [base+idx*8+disp32]    8B BC 08 <disp32>   (mod=10, rm=100, SIB)
 static bool dx12_PatchMemDisp(uint64_t rva, int64_t delta, const char* name) {
     uint64_t addr = ResolveExe(rva);
-    if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
         return false;
@@ -628,7 +606,6 @@ static bool dx12_PatchMemDisp(uint64_t rva, int64_t delta, const char* name) {
 // imm32 是 sign-extended，负值（减法）也合法。
 static bool dx12_PatchAddImm32(uint64_t rva, int64_t newImm, const char* name) {
     uint64_t addr = ResolveExe(rva);
-    if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
         return false;
@@ -675,7 +652,6 @@ static bool dx12_PatchAddImm32(uint64_t rva, int64_t newImm, const char* name) {
 static bool dx12_PatchMovImm32(uint64_t rva, uint32_t expectImm, uint32_t newImm,
                                const char* name) {
     uint64_t addr = ResolveExe(rva);
-    if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
         return false;
@@ -733,7 +709,6 @@ static bool dx12_PatchMovImm32(uint64_t rva, uint32_t expectImm, uint32_t newImm
 static bool dx12_ReplaceInsn(uintptr_t rva, const std::vector<uint8_t>& newBytes,
                              const char* name) {
     uint64_t addr = ResolveExe(rva);
-    if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] replace: RVA 0x%X unavailable (%s)", (unsigned)rva, name);
         return false;
@@ -803,7 +778,6 @@ static bool dx12_AsmMemInsn(int kind, asmjit::x86::Gp base, asmjit::x86::Gp idx,
 // 上限字节补丁
 static void dx12_PatchLimitByte(uintptr_t rva, uint8_t byte, const char* name) {
     uint64_t addr = ResolveExe(rva);
-    if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
         return;
@@ -981,7 +955,10 @@ static bool dx12_InstallHooks() {
     }
 
     g_api->Log("[DX12] hooks installed: %d/2", ok);
-    return ok > 0;
+    // 必须两个都装上：AddResource 与 Release 分别负责"新数组插入"与"新数组回收"，
+    // 只装一个会让同一个索引的 refcount 分裂在两套数组上（见上方 kSiteAdd 的注释），
+    // 那比完全不装更糟。返回 false 时调用方会整体放弃，不做任何上限补丁。
+    return ok == 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,7 +1403,13 @@ void UnlockModelLimit_Dx12_Init() {
     if (!dx12_InitExtendedArrays()) {
         return;
     }
-    dx12_InstallHooks();
+    // hook 装不上就必须整体放弃：refcount 写入仍落在旧数组上，而下面的
+    // PatchLimitByte 会把阈值提到 16384，m_RefCount 越界写坏 m_uCurPipe /
+    // m_DeletionPipe —— 正是文件头记的"部分生效即崩"形态。
+    if (!dx12_InstallHooks()) {
+        g_api->Log("%s", "[DX12] hook install failed - aborting (no patches applied)");
+        return;
+    }
 
     if (!dx12_ApplyRedirectPatches()) {
         g_api->Log("[DX12] redirects incomplete - skipping limit patches (fail-safe)");
