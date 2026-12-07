@@ -6,7 +6,7 @@
 //   1) 删除已从 HookAPI.h 移除的 RegisterGameCoreReady / RegisterGameCoreTeardown：
 //      本工程是 GameCore 插件，OnLoad 执行时 GameCore 已加载完毕，代际回调没有意义；
 //      退局时 Loader 按 owner 自动回滚钩子。
-//   2) 取址从"裸 RVA + 序言特征码"改为 HookName(符号) + AOB 兜底（已废弃：函数定位由 loader 匹配完成）（见 Common/GameCoreResolve.h）：
+//   2) 取址从"裸 RVA + 序言特征码"改为 HookName(符号) + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）（见 Common/GameCoreResolve.h）：
 //      裸 RVA 在符号库与当前映像对不上时会被 Loader 原样透传，等于把钩子装到错误函数上。
 //   3) 人类玩家判定改为按符号名解析 Player::Instance::IsHuman（直调用，不装钩），
 //      解析失败时人类跳过分支自动失效
@@ -57,7 +57,7 @@ constexpr HookInfo kTargetBuildingDefs = HookName("GameCore::Definitions::GetBui
 // GameCore::Player::Instance::IsHuman —— 纯函数，直调用（不装钩）。
 // 序言：sub rsp,28h; mov edx,[rcx+0D8h]（+0xD8 = PlayerID，与遍历链的认知互证）。
 // 注意：该前缀在当前映像里有 7 处同形命中（引擎把这段"取玩家配置"的样板内联了很多份），
-// 所以**不带 AOB 兜底（已废弃：函数定位由 loader 匹配完成）**——带上只会随机命中别的函数。符号名本身唯一，够用。
+// 所以**不带 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）**——带上只会随机命中别的函数。符号名本身唯一，够用。
 constexpr HookInfo kTargetPlayerIsHuman =
 	HookName("GameCore::Player::Instance::IsHuman");
 

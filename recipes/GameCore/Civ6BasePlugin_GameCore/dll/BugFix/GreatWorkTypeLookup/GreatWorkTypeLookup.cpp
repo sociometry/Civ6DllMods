@@ -7,7 +7,7 @@
 // 相对上一版的改动（兼容性修复）：
 //   1) 删除 RegisterGameCoreReady / RegisterGameCoreTeardown：本工程是 GameCore 插件，
 //      OnLoad 时 GameCore 已就绪，代际回调没有意义；退局由 Loader 按 owner 回滚。
-//   2) 取址改为「符号名（含修饰名）为主 + AOB 兜底（已废弃：函数定位由 loader 匹配完成）」，
+//   2) 取址改为「符号名（含修饰名）为主 + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）」，
 //      不再依赖裸 RVA（见 Common/GameCoreResolve.h）。
 //   3) 缓存表加容量上限，避免异常哈希把表撑爆。
 //

@@ -48,63 +48,36 @@
 #pragma once
 
 #include "HookAPI.h"
-#include "GameCoreAobs.h"   // 每个函数目标的 AOB 兜底表
 
 #include <cstdint>
 
 namespace gc {
 
-// ---------------------------------------------------------------------------
-// 按 HookInfo 的 RVA 查 AOB 兜底表
+// 解析一条 HookInfo，并把结果转成目标函数类型。
 //
-// ResolveByHookInfo 只有在主路径【返回空】时才走 AOB；但 SymbolMatch 有时会
-// "校正到入口附近"（地址可读、偏移已变），那种情况主路径是成功的，
-// 兜底不会触发 —— 所以这里额外提供"强制 AOB"的能力给调用方自检后使用。
-// ---------------------------------------------------------------------------
-inline const GameCoreAob* FindAob(uintptr_t rva) {
-	for (const auto& a : kGameCoreAobs) {
-		if (a.rva == rva) return &a;
-	}
-	return nullptr;
-}
-
-// 解析一条 HookInfo（主路径失败自动走 AOB 兜底），并把结果转成目标函数类型。
+// 这里**不做任何兜底**：函数定位与消歧已全部内化到 Loader 的 SymbolMatch
+// （旧容器 + pdata 匹配 + 头哈希 + 函数体 AOB/字符串/调用者/调用图恢复），
+// 建表时对每条映射都做过字节确认（VerifyMappedByAob），未通过的直接从表里剔除。
+// 插件侧再扫一遍特征码是同义反复，而且会掩盖"映射确实失效"这个事实。
+//
+// 解析失败返回 nullptr，调用方必须按 fail-closed 处理（禁用对应功能），
+// 不要拿一个未经确认的地址去装钩。
 template <typename T>
 inline T Resolve(HookAPI* api, HookImageId image, const HookInfo& info) {
 	if (!api) return nullptr;
-	void* p = ResolveByHookInfo(api, image, info);
-	if (p) return reinterpret_cast<T>(p);
-	// 主路径（符号名 + 声明里自带的 aob）都失败时，再试一次兜底表
-	if (info.kind == kHookInfoRva && info.u.rva) {
-		if (const GameCoreAob* a = FindAob(info.u.rva)) {
-			void* hit = nullptr;
-			if (a->aob && *a->aob) {
-				hit = api->ResolveByPattern(image, a->aob, kSectionText,
-					a->index ? a->index : 1);
-			}
-			if (hit) {
-				if (api->IsDebugLogEnabled()) {
-					api->Log("[GameCoreResolve] RVA 0x%X 符号失效，AOB 定位到 %p (%s)",
-						static_cast<unsigned>(info.u.rva), hit, a->name);
-				}
-				return reinterpret_cast<T>(
-					reinterpret_cast<uintptr_t>(hit) + a->delta);
-			}
-		}
-	}
-	return nullptr;
+	return reinterpret_cast<T>(ResolveByHookInfo(api, image, info));
 }
 
-// 兼容旧调用点的包装：解析 +（已停用的）序言校验参数。
+// 兼容旧调用点的包装：解析 + 失败日志。
 //
-// 参数 sig / sigLen 仍然保留，纯粹为了不改动各模块的调用代码；
-// 它们现在【完全不被使用】。新代码请直接调用 Resolve<T>()。
+// 参数 sig / sigLen 保留纯粹为了不改动各模块的调用代码；它们现在【完全不被使用】。
+// 新代码请直接调用 Resolve<T>()。
 template <typename T>
 inline T ResolveVerified(HookAPI* api, HookImageId image, const HookInfo& info,
 	const uint8_t* /*sig*/, size_t /*sigLen*/, const char* label) {
 	T fn = Resolve<T>(api, image, info);
 	if (!fn && api && label) {
-		api->Log("[%s] target not resolvable (symbol + aob both failed)", label);
+		api->Log("[%s] target not resolvable (symbol resolution failed)", label);
 	}
 	return fn;
 }

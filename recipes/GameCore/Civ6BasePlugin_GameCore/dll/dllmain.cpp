@@ -49,7 +49,8 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 	if (!HookAPI_RequireAll(api,
 			&HookAPI::Log,
 			&HookAPI::ResolveByName,
-			&HookAPI::ResolveByPattern,
+			// ResolveByPattern 不再要求：GameCore 侧的 AOB 兜底表（GameCoreAobs.h）已删除，
+			// 函数定位全部走符号名 + Loader 的 SymbolMatch。
 			&HookAPI::ResolveByRva,
 			&HookAPI::ResolveByRvaEx,
 			&HookAPI::MakeHash,

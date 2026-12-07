@@ -34,7 +34,7 @@ namespace {
 // ---------------------------------------------------------------------------
 // 目标描述
 // ---------------------------------------------------------------------------
-// 只有修饰名、不带 AOB 兜底（已废弃：函数定位由 loader 匹配完成）的目标，原因都是"前缀在当前映像里不唯一"（实测命中数）：
+// 只有修饰名、不带 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）的目标，原因都是"前缀在当前映像里不唯一"（实测命中数）：
 //   ScopedInstance<*,*>::GetInstance 的四个实例   731 处（三者序言完全相同）
 //   IPlayer::GetPlayerInstance                    109 处
 //   std::string::assign                            82 处
@@ -42,7 +42,7 @@ namespace {
 // 命中多处时 Loader 只取第一个，兜底等于随机跳转，所以宁可放弃也不乱指。
 // 它们的修饰名本身唯一，符号名解析已足够。
 //
-// 前缀唯一（1 处）的目标才带 AOB 兜底（已废弃：函数定位由 loader 匹配完成），见下面 kTargetGetModifiersOwnedBy 等。
+// 前缀唯一（1 处）的目标才带 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch），见下面 kTargetGetModifiersOwnedBy 等。
 constexpr HookInfo kTargetUnitGetInstance = HookName(
 	"?GetInstance@?$ScopedInstance@VIUnit@Lua@GameCore@@VInstance@Unit@3@@Lua@GameCore@@SAPEAVInstance@Unit@3@PEAUlua_State@@H_N@Z");
 
@@ -62,7 +62,7 @@ constexpr HookInfo kTargetMakeObjectCity = HookName(
 	"?MakeObject@GameEffects@@YA?AV?$shared_ptr@VIModifierObject@GameEffects@@@std@@PEBVInstance@City@GameCore@@@Z");
 constexpr HookInfo kTargetMakeObjectPlayer = HookName(
 	"?MakeObject@GameEffects@@YA?AV?$shared_ptr@VIModifierObject@GameEffects@@@std@@PEBVInstance@Player@GameCore@@@Z");
-// District 这个重载的前缀在映像里唯一（1 处），所以它是四个里唯一带 AOB 兜底（已废弃：函数定位由 loader 匹配完成）的；
+// District 这个重载的前缀在映像里唯一（1 处），所以它是四个里唯一带 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）的；
 // 另外三个（Unit/City/Player）头部逐字节相同、命中 3 处，兜底会随机指到兄弟重载，
 // 因此只写修饰名，靠 kSigMakeObject 做粗校验。
 constexpr HookInfo kTargetMakeObjectDistrict = HookName("?MakeObject@GameEffects@@YA?AV?$shared_ptr@VIModifierObject@GameEffects@@@std@@PEBVInstance@District@GameCore@@@Z");
@@ -83,7 +83,7 @@ constexpr HookInfo kTargetPlayerGetInstance = HookName(
 //   GetModifiersOwnedBy(system, outVec, ownerSp)  内部取 IModifierObject::vftable+0x60
 //     返回的自有索引表，逐个查 system+96 的 map，命中的 shared_ptr<IModifier> 塞进 outVec
 //   GetModifierOwnedByCount(system, idString, ownerSp) -> int
-// 这两条是 Detach 的核心，特征码实测各 1 处命中，因此带 AOB 兜底（已废弃：函数定位由 loader 匹配完成）。
+// 这两条是 Detach 的核心，特征码实测各 1 处命中，因此带 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）。
 constexpr HookInfo kTargetGetModifiersOwnedBy = HookName("?GetModifiersOwnedBy@ModifierSystem@GameEffects@@QEBA?AV?$vector@V?$shared_ptr@VIModifier@GameEffects@@@std@@U?$Allocator@V?$shared_ptr@VIModifier@GameEffects@@@std@@@Memory@GameEffects@@@std@@AEBV?$shared_ptr@VIModifierObject@GameEffects@@@4@@Z");
 
 constexpr HookInfo kTargetGetModifierOwnedByCount = HookName("?GetModifierOwnedByCount@ModifierSystem@GameEffects@@QEBAHAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@AEBV?$shared_ptr@VIModifierObject@GameEffects@@@4@@Z");

@@ -120,11 +120,26 @@ python tools/aobgen.py check --exe 旧.exe --cross 新.exe --aob "48 8D 0D ?? ??
 - 唯一性不足时用 `--prepend` 向前补指令
 - **不要用 `--index`**：版本重排后「升序第几个」必然指错
 
-### 存量 AOB 表
+### 存量 AOB 表：只保留"跨变体寻址"与"顺序保护"两种正当用途
 
-`recipes/GameCore/.../Common/GameCoreAobs.h` 与 `TerrainRebake_Aobs.h` 等是旧写法的历史遗留
-（插件侧自行用 `ResolveByPattern` 兜底）。**不再新增**，新代码只用 RVA/符号；
-存量条目在改动到相关功能时逐步移除。
+**已删除**：`recipes/GameCore/.../Common/GameCoreAobs.h`（13 条函数 AOB 兜底）。
+它只在 `info.kind == kHookInfoRva` 时被查，而 GameCore 插件全部用 `HookName`
+（`kHookInfoName`），所以整张表从来没被查询过——纯死代码。
+
+**保留**（它们不是"防御性兜底"，删掉会引入真实 bug）：
+
+* `TerrainRebake_Aobs.h` —— **跨变体寻址**。DX11 与 DX12 的同一函数 RVA 不同
+  （实测 ProcessUpdates / RebakeCache / TerrainBakeUpdate 在 DX12 上分别落在其它函数
+  +129 / +1425 / +7664 处），而 Loader 在头身份相同时走恒等短路、原样返回旧 RVA。
+  `ResolveExeFn` 用表里的开头必配字节做入口确认，不符才按 AOB 在本变体重新定位。
+* `UnlockModelLimit_Dx11_Sites.h` / DX12 对应表 —— 两个用途：
+  ① 站点在函数**内部**（`delta` 是函数内偏移），`ResolveByRva` 只给函数起点；
+  ② `PreResolveSites` 必须先解析全部 51 个站点再动字节，否则自己的补丁会改掉
+     后续站点要匹配的特征码（AddRefVB / LockDynamicVB 会静默漏打）。
+
+判断标准：**AOB 只有在"Loader 给不出正确地址"或"必须先于副作用解析"时才保留**。
+单纯"怕主路径失败"的兜底不要写——Loader 建表时已对每条映射做过字节确认
+（`VerifyMappedByAob`），未通过的直接从表里剔除，插件侧再扫一遍是同义反复。
 
 ### 掩码走内嵌 HDE64（capstone 有已知 bug，已不再使用）
 

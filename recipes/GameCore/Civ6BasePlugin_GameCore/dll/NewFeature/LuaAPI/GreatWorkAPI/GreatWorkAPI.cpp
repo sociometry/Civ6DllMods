@@ -5,7 +5,7 @@
 // 相对上一版的改动（兼容性修复）：
 //   1) EditPlayer -> GetPlayer（HookAPI.h 中的现名）；
 //   2) 删除 RegisterGameCoreReady / RegisterGameCoreTeardown，改为 OnLoad 内直接解析；
-//   3) 全部取址改为符号名（含修饰名）+ AOB 兜底（已废弃：函数定位由 loader 匹配完成），不再依赖裸 RVA；
+//   3) 全部取址改为符号名（含修饰名）+ AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch），不再依赖裸 RVA；
 //   4) Lua 侧参数从 LuaCheckInteger（会抛 Lua 错误）改为 LuaType 判断 + OptInteger，
 //      非法参数返回 false 而不是让脚本报错；
 //   5) 同时注册到 gameplay 与 UI 两个脚本环境（CE 版只有 gameplay）。
@@ -39,7 +39,7 @@ namespace {
 // 目标描述（AOB 均在当前 IDB 内唯一命中）
 // ---------------------------------------------------------------------------
 // Culture::Edit 的样板前缀（push rbx; sub rsp,20h; mov ebx,cs:xxx; call ...）在当前映像里
-// 有 47 处同形命中，AOB 兜底（已废弃：函数定位由 loader 匹配完成）会随机命中；它的修饰名唯一，因此只用符号名。
+// 有 47 处同形命中，AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）会随机命中；它的修饰名唯一，因此只用符号名。
 constexpr HookInfo kTargetCultureEdit = HookName("GameCore::Game::Culture::Edit");
 
 constexpr HookInfo kTargetFindOrAddGreatWork = HookName("GameCore::Game::Culture::FindOrAddGreatWork");

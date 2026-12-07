@@ -5,7 +5,7 @@
 // 相对上一版的改动（兼容性修复）：
 //   1) 删除 RegisterGameCoreReady / RegisterGameCoreTeardown（本工程是 GameCore 插件，
 //      OnLoad 时 GameCore 已就绪；退局由 Loader 按 owner 回滚钩子）；
-//   2) 取址改为「符号名为主 + AOB 兜底（已废弃：函数定位由 loader 匹配完成）」，不再依赖裸 RVA。
+//   2) 取址改为「符号名为主 + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）」，不再依赖裸 RVA。
 //
 // 反编译核实（当前 Steam 版 GameCore_XP2_FinalRelease.dll IDB）：
 //

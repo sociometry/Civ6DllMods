@@ -38,7 +38,7 @@ namespace {
 
 // Map::Plot::Instance::GetAppeal —— 虚函数体本体（vtable 槽 5）。
 // 序言 push rbx; sub rsp,20h; mov rax,[rcx] ... 在映像内有多处同形，
-// 因此只走符号名，不带 AOB 兜底（已废弃：函数定位由 loader 匹配完成）。
+// 因此只走符号名，不带 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）。
 constexpr HookInfo kTargetGetAppeal = HookName("GameCore::Map::Plot::Instance::GetAppeal");
 
 // Lua 参数 -> Plot::Instance*

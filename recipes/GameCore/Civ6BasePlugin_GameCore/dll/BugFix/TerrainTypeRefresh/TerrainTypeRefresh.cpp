@@ -90,7 +90,7 @@ constexpr HookInfo kTargetSetTerrainType = HookName("?_SetTerrainType@Builder@Te
 //   Event::Send(uint64 hash, V const&, V const&, V const&)
 //                                                YAH **静态**函数：rcx=hash, rdx/r8/r9=三个 Value
 // ---------------------------------------------------------------------------
-// AOB 兜底（已废弃：函数定位由 loader 匹配完成）里把 [rcx+8] 的常量也写死（Value_1 是 2、Value_5 是 1），
+// AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）里把 [rcx+8] 的常量也写死（Value_1 是 2、Value_5 是 1），
 // 否则 Value_1 与 Value_2 的字节完全相同，兜底会随机落到其中一个：
 // 两者只差"变体类型"，落错会让 Send 收到一个类型不对的 Value。
 // 【注意符号名】这两个构造器在映像里有两个"同签名副本"（新版坐标，工具已核对）：
@@ -99,14 +99,14 @@ constexpr HookInfo kTargetSetTerrainType = HookName("?_SetTerrainType@Builder@Te
 //   key+int 版 @0x5FD7B0 —— 6 条指令的短版本，正是本模块要的（mangled 是
 //                        ??0Value@Reporting@GameCore@@QEAA@IH@Z，demangled 编号 Value_2）
 // AOB 命中的是后者（0x5FD7B0），所以主路径必须写 IH 修饰名；
-// 写 Value_1 会让主路径拿到 0x5FD730（参数类型不同！）而 AOB 兜底（已废弃：函数定位由 loader 匹配完成）拿到 0x5FD7B0，
+// 写 Value_1 会让主路径拿到 0x5FD730（参数类型不同！）而 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）拿到 0x5FD7B0，
 // 两条路指向不同的函数，属于最坏的一种"看起来能跑"。
 constexpr HookInfo kTargetValueInt = HookName("??0Value@Reporting@GameCore@@QEAA@IH@Z");
 constexpr HookInfo kTargetValueBool = HookName("GameCore::Reporting::Value::Value_5");
 constexpr HookInfo kTargetValueCoord = HookName("??0Value@Reporting@GameCore@@QEAA@IAEBUPlotCoord@2@@Z");
 constexpr HookInfo kTargetValueDtor = HookName("??1Value@Reporting@GameCore@@QEAA@XZ");
 // Event::Send 有 5 个重载，前 40 字节（保存寄存器 + ms_bEnabled 检查 + 尾部跳转）
-// 完全同构，只有后面 SetVariant 的调用次数不同。取 AOB 兜底（已废弃：函数定位由 loader 匹配完成）时必须显式指定序位：
+// 完全同构，只有后面 SetVariant 的调用次数不同。取 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）时必须显式指定序位：
 // 按地址升序，3-Value 版（本模块要用的 `(Type, Value const&, Value const&, Value const&)`）
 // 排第 5 —— 与 SetSubmerged 反编译里调用的那个一致。
 constexpr HookInfo kTargetSend = HookName("?Send@Event@Reporting@GameCore@@YAHUType@123@AEBVValue@23@11@Z");

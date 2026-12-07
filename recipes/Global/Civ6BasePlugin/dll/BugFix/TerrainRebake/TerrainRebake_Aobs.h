@@ -1,16 +1,26 @@
 #pragma once
 #include <cstdint>
 
-// TerrainRebake 的函数目标 AOB 兜底 —— 由 tools/aobgen.py site 生成。
+// TerrainRebake 的函数目标 AOB 表 —— 由 tools/aobgen.py site 生成。
 //
-// 基准映像：CivilizationVI.exe（当前版本）
+// 基准映像：CivilizationVI.exe（当前版本，DX11）
 //           TimeDateStamp 0x6AF3BD12 / SizeOfImage 0x36D2000
 //
-// 主路径是 ResolveByRva（SymbolMatch 跨版本校正）；SymbolMatch 对落在 .pdata
-// 空隙里的函数直接返回 0，对某些函数又会把旧 RVA 校正到'入口附近'（可读但
-// 偏移已变），两种情况都不会报错 —— 所以要 AOB 兜底。
+// 【这不是"防御性兜底"，是跨变体寻址】
 //
-// rva   : RVA，查表 key，与 kRva* 常量一致（两边都用当前版本坐标）
+// 这张表的首要用途不是"主路径失败时再试一次"，而是**区分 DX11 / DX12 两个变体**：
+// 同一函数在两个变体里的 RVA 并不相同（实测 ProcessUpdates / RebakeCache /
+// TerrainBakeUpdate 在 DX12 上分别落在其它函数 +129 / +1425 / +7664 处）。
+// 而 Loader 在"头身份相同"时会走恒等短路（CorrectRvaLocked 的
+// if (ctx.identical) return oldRva;），把 DX11 的 RVA 原样返回 —— 那是"别的函数中段"
+// 这种可读地址，装钩不会报错，但装错了。
+//
+// 所以 ResolveExeFn 的流程是：
+//   1) ResolveByRva 拿到候选；
+//   2) 用本表该条目的开头必配字节做**入口确认**（AobHeadMatch）；
+//   3) 不符（= 变体布局不同）则按 AOB 在本变体里重新定位。
+//
+// rva   : RVA，查表 key，与 kRva* 常量一致（两边都用 DX11 坐标）
 // delta : patchAddr = hit + delta（锚点是指令起点，站点可能落在指令中间）
 
 struct TerrainRebakeAob {

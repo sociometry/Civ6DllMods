@@ -21,7 +21,7 @@ static constexpr bool kVerboseLog = false;
 #include <cstring>
 #include <algorithm>
 
-#include "TerrainRebake_Aobs.h"     // 每个函数目标的 AOB 兜底（已废弃：函数定位由 loader 匹配完成）（主路径失效时用）
+#include "TerrainRebake_Aobs.h"     // 每个函数目标的 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）（主路径失效时用）
 #include "TerrainHillsNoise.h"
 #include "TerrainElemWindow.h"        // 4 张真实锥形窗口（TER_Hills_Continental_Element 2048^2）
 
@@ -426,7 +426,7 @@ constexpr char kAob_VBList[] =
 	"48 83 EC 48 44 0F B7 C1 | 4C 8D 15 xx xx xx xx";
 
 // ---------------------------------------------------------------------------
-// 函数取址：ResolveByRva 主路径 + AOB 兜底（已废弃：函数定位由 loader 匹配完成）
+// 函数取址：ResolveByRva 主路径 + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）
 //
 // 只用 ResolveByRva 是不够的：SymbolMatch 对落在 .pdata 空隙里的函数直接返回 0，
 // 对某些函数又会"校正到入口附近"（可读但偏移变），两种情况都不会报错。

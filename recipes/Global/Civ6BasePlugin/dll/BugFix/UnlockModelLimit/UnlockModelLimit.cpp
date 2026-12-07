@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <algorithm>
 
-// 站点 AOB 表（可选生成物）：存在时给补丁站点启用 AOB 兜底（已废弃：函数定位由 loader 匹配完成）。
+// 站点 AOB 表（可选生成物）：存在时给补丁站点启用 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）。
 #if __has_include("UnlockModelLimit_Dx11_Sites.h")
 #include "UnlockModelLimit_Dx11_Sites.h"
 #define DX11_HAS_SITE_AOB 1
@@ -306,7 +306,7 @@ static bool EncodeAndApplySPIPatch(uint64_t addr, uint64_t target, bool isLea,
     return true;
 }
 
-// RVA 解析失败时的 AOB 兜底（已废弃：函数定位由 loader 匹配完成）（同 DX12 分支）。
+// RVA 解析失败时的 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）（同 DX12 分支）。
 //
 // 只按站点自己的函数体内 AOB 定位，再 +delta 落到站点（delta 是函数内偏移，整体平移下不变）。
 // 引用型锚定（targetAob）已删除 —— 那类「唯一调用指令」在容器里是 vices 已经记录的关系，
@@ -647,7 +647,7 @@ static void ApplyIBVBIndexedPatches() {
 
 // SPI AddResource @ RVA 0x940EC1（indexReg=rcx, tempReg=r9）
 static bool InstallHook_AddResourceSPI() {
-    // 站点解析：RVA + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
+    // 站点解析：RVA + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
     // 这段 AddResource 尾段在全 exe 里有多处逐字节相同（只有 lea 的 disp32 不同）。
     // AOB 已越过函数末尾（ret + CC 填充）扩到下一函数序言——SPI 与 IB/VB 的邻居不同，
     // 据此达到唯一命中，不再用 index（AGENTS.md §3：多命中禁 index）。
@@ -694,7 +694,7 @@ static bool InstallHook_AddResourceSPI() {
 
 // SPI ReleaseResource @ RVA 0x9569E1（indexReg=r8, tempReg=r9）
 static bool InstallHook_ReleaseSPI() {
-    // 站点解析：RVA + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
+    // 站点解析：RVA + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
     // add+mov 序列在全 exe 里有多处相同；AOB 已扩到唯一（含后续字节区分 SPI 与 IB/VB），
     // 不再用 index（AGENTS.md §3）。
     static constexpr HookInfo kSite = HookRva(0x9569E1);
@@ -731,7 +731,7 @@ static bool InstallHook_ReleaseSPI() {
 
 // IB/VB AddResource @ RVA 0x940831（indexReg=rcx, tempReg=r9；需要 firstSize）
 static bool InstallHook_AddResource() {
-    // 站点解析：RVA + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
+    // 站点解析：RVA + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
     // 与 SPI AddResource 的指令序列逐字节相同；AOB 越过函数末尾扩到下一函数序言达到唯一
     // （IB/VB 的邻居与 SPI 不同），不再用 index（AGENTS.md §3）。
     static constexpr HookInfo kSite = HookRva(0x940831);
@@ -800,7 +800,7 @@ static bool InstallHook_AddResource() {
 
 // IB/VB Release @ RVA 0x9565DA（indexReg=r8, tempReg=r9；需要 firstSize）
 static bool InstallHook_Release() {
-    // 站点解析：RVA + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
+    // 站点解析：RVA + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
     // AOB 命中 add 指令起点，hook 点在其后 9 字节的 mov（见下方注释）。
     // RVA 必须指向【add 指令起点 0x9565d1】，与 kExpect 的字节对齐：
     //   0x9565d1  add dword [rbx+r8*4+0x80], -1   ← 42 83 84 83 80 00 00 00 FF

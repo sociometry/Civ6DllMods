@@ -78,7 +78,7 @@ namespace {
 //   GreatWorkTypes __thiscall (Buildings*, GreatPersonIndividualTypes, PlotCoord, BuildingTypes*)
 //   rcx = Buildings*，edx = individualType，r8 = PlotCoord（8 字节打包），r9 = BuildingTypes*
 //   返回：放进去的 GreatWorkTypes；-1 = 没找到能放的槽。
-constexpr HookInfo kTargetAddToBuilding = HookName("GameCore::City::Buildings::AddGreatWorkToBuilding");   // 该序言在库里有两处命中（0x109890 与 0x2ECB00），不能做 AOB 兜底（已废弃：函数定位由 loader 匹配完成）
+constexpr HookInfo kTargetAddToBuilding = HookName("GameCore::City::Buildings::AddGreatWorkToBuilding");   // 该序言在库里有两处命中（0x109890 与 0x2ECB00），不能做 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）
 
 // ProtoSignal<void(City::Instance const*, GreatWorkTypes)>::Dispatch（RVA 0xDA700）
 //

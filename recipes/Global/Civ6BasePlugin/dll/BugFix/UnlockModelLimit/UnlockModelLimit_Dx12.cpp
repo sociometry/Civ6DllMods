@@ -32,7 +32,7 @@
 #include <cstdint>
 #include <algorithm>
 
-// 站点 AOB 表（可选生成物）：存在时给所有 patch 站点启用 AOB 兜底（已废弃：函数定位由 loader 匹配完成）。
+// 站点 AOB 表（可选生成物）：存在时给所有 patch 站点启用 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）。
 #if __has_include("UnlockModelLimit_Dx12_Sites.h")
 #include "UnlockModelLimit_Dx12_Sites.h"
 #define DX12_HAS_SITE_AOB 1
@@ -446,7 +446,7 @@ static bool dx12_InitExtendedArrays() {
 //   而 6 个上限字节补丁照常生效 —— 阈值提到 16384 但数组仍是 8192，
 //   m_RefCount 越界写坏 m_uCurPipe/m_DeletionPipe，DX12 启动即崩。
 //   教训：补丁要么全上，要么全不上，不能"部分生效"。
-// RVA 解析失败时的 AOB 兜底（已废弃：函数定位由 loader 匹配完成）：从生成表里找同 rva 的站点，用指令级特征码重新定位。
+// RVA 解析失败时的 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）：从生成表里找同 rva 的站点，用指令级特征码重新定位。
 // 命中后加上 delta（调用侧 rva 与指令起点的差）还原到原来的操作位置。
 // 表不存在或未命中返回 0，调用方按原有失败路径处理（fail-closed）。
 static uint64_t dx12_SiteFallback(uintptr_t rva, const char* name) {
@@ -855,7 +855,7 @@ static bool dx12_InstallHooks() {
 // 注意：区分【列表】(IB vs VB) 的 cmp rbx, mVBList 仍必须保留，那是另一回事。
 #define DX12_IBVB_SPLIT 0
     {
-        // 站点解析：RVA 主路径 + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 入口字节校验（docs/PLUGIN_GUIDE.md §5.2）
+        // 站点解析：RVA 主路径 + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch） + 入口字节校验（docs/PLUGIN_GUIDE.md §5.2）
         // index=3：该序列在 DX12 里共 9 处命中，第 3 个才是 ID3D11Buffer 那一族的 AddResource。
         static constexpr HookInfo kSiteAdd = HookRva(0x941b21);
         static const uint8_t kExpectAdd[] = { 0xFF, 0x84, 0x8B, 0x80, 0x00, 0x00, 0x00 };
@@ -924,7 +924,7 @@ static bool dx12_InstallHooks() {
 // trampoline 内含 add+mov 两条原始指令，所以 < LIMIT 分支跳它起点即可，
 // ZF 由 trampoline 里的 add 产生，jnz 语义正确。
     {
-        // 站点解析：RVA 主路径 + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 入口字节校验（docs/PLUGIN_GUIDE.md §5.2）
+        // 站点解析：RVA 主路径 + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch） + 入口字节校验（docs/PLUGIN_GUIDE.md §5.2）
         // index=3：add+mov 序列在 DX12 里共 8 处相同，按地址升序第 3 个是 IB/VB 一族。
         static constexpr HookInfo kSiteRel = HookRva(0x94E4C1);
         static const uint8_t kExpectRel[] = { 0x42, 0x83, 0x84, 0x83, 0x80, 0x00, 0x00, 0x00, 0xFF };
@@ -1179,7 +1179,7 @@ static void __fastcall Dx12ShutdownCleanupHook(void* listPtr) {
 
 static bool dx12_InstallShutdownCleanupHook() {
     using namespace dx12;
-    // 函数入口：RVA 主路径 + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 序言字节校验（docs/PLUGIN_GUIDE.md §5.2）
+    // 函数入口：RVA 主路径 + AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch） + 序言字节校验（docs/PLUGIN_GUIDE.md §5.2）
     // index=2：该序言在 DX12 里共 7 处命中，第 2 个才是 IB/VB 版的全表清理。
     static constexpr HookInfo kSiteShutdown = HookRva(0x945F70);
     static const uint8_t kExpectShutdown[] = {

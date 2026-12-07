@@ -107,13 +107,13 @@ inline uint64_t ResolveExe(uintptr_t rva) {
 }
 
 // ---------------------------------------------------------------------------
-// 站点解析（docs/PLUGIN_GUIDE.md §5.2）：HookInfo 主路径 + AOB 兜底 + 字节校验。
+// 站点解析（docs/PLUGIN_GUIDE.md §5.2）：HookInfo 主路径 + 落点字节校验。
 //
 // 为什么要在这里再做一次字节校验：跨版本更新时 SymbolMatch 可能把旧 RVA 矫正到
 // 函数入口附近 —— 地址可读，但要的那条指令不在那个偏移上。这种「主路径成功但
 // 落点错误」ResolveByHookInfo 本身发现不了，只能由调用方比对期望字节。
 //
-// AOB 兜底已删除：定位与消歧都内化到 SymbolMatch 的匹配阶段了。
+// AOB 兜底已移除：定位与消歧都内化到 Loader 的 SymbolMatch 匹配阶段了。
 // 落点字节不符就直接返回 0（fail-closed），不猜。
 // ---------------------------------------------------------------------------
 inline uint64_t ResolveSite(const HookInfo& info, const uint8_t* expect, size_t n,
