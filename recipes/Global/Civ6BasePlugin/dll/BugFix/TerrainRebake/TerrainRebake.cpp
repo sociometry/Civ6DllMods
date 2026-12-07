@@ -119,7 +119,8 @@ namespace {
 // ---------------------------------------------------------------------------
 // exe 侧地址（RVA = VA - 0x140000000）
 // ---------------------------------------------------------------------------
-constexpr uintptr_t kRvaTerrainContext = 0x2306E20;   // g_TerrainContext（AOB 解析失败时的兜底；正常走 kAob_TerrainContext）
+// g_TerrainContext 是 .data 全局，只能用 kAob_TerrainContext 现算（见 Init）。
+// 不要写死 RVA：DX11 是 0x2306E20，DX12 是 0x233E4A0（差 226,944 字节）。
 constexpr uintptr_t kRvaRebakeCache    = 0x609FB0;    // 回退路径
 
 // Terrain::Cell::Manager::GetCellRenderData(TFGXInt2)   exe RVA 0xC60200
@@ -279,7 +280,9 @@ struct HillsTypeCopy {
 	size_t         wBytes = 0;
 	unsigned       wStride = 0, wW = 0, wH = 0;
 };
-static HillsTypeCopy g_hillsTypes[16];
+// 容量常量：所有"按整数下标写这个数组"的循环都必须用它，而不是字面量 16 或别的上限。
+constexpr unsigned kMaxHillsTypes = 16;
+static HillsTypeCopy g_hillsTypes[kMaxHillsTypes];
 // 元素 pass 的基高 E（.so TerrainElementPass::Build 里 *(v6+160)，实测 3.5）。
 // 官方合成式 h = (1-w)h_old + w(E + hs*u8 + bh)，E 参与绝对高度。
 static float volatile g_hillsElemBase = 3.5f;
@@ -293,6 +296,22 @@ volatile bool g_wantDump = false;
 
 // 前向声明：IsReadableRange 定义在文件更后面，但 GetCellRenderData 的探针要用
 bool IsReadableRange(const void* ptr, size_t len);
+
+// 按真实 cell 网格把坐标归一化。
+//
+// 为什么必须有：GetCellRenderData 内部是 data + 944*(x + w*y)，**完全不做边界检查**，
+// 越界的 x/y 会读到别的格甚至映像外的内存，随后被当成本格的渲染数据写进去。
+// updateGrid 在这两个字段上给的是网格尺寸（实测 22×22 之类的 cell 网格）。
+static void NormalizeCellCoord(void* updateGrid, int32_t* x, int32_t* y) {
+	if (!updateGrid) return;
+	const char* const ug = static_cast<const char*>(updateGrid);
+	if (!IsReadableRange(ug + kOffUpdateGridToCellMgr, 12)) return;
+	const char* const mgr = ug + kOffUpdateGridToCellMgr;
+	const uint32_t gw = *reinterpret_cast<const uint32_t*>(mgr);
+	const uint32_t gh = *reinterpret_cast<const uint32_t*>(mgr + 4);
+	if (x && gw > 0 && gw <= 4096) *x = static_cast<int32_t>(static_cast<uint32_t>(*x) % gw);
+	if (y && gh > 0 && gh <= 4096) *y = static_cast<int32_t>(static_cast<uint32_t>(*y) % gh);
+}
 // 定义在后面，但 GetCellRenderData 的无人值守自测要提前用
 
 bool ApplyCellHeightEdit(void* updateGrid, int32_t cx, int32_t cy, float delta, int32_t terrainType, int32_t oldTerrainType);
@@ -386,7 +405,7 @@ int64_t       g_injectCoord = 0;
 // 它只对 "sidecar 与当前映像同版" 成立；游戏一更新就静默指向别的函数 / 全局。
 // 本文件里的所有取址已改为：
 //   · .text 函数   -> api->ResolveByRva（SymbolMatch 跨版本校正）
-//   · .data 全局   -> ResolveExeDataSlot（用 AOB 现算 disp32，见下面的常量）
+//   · .data 全局   -> ResolveDataByAob（用 AOB 现算 disp32，见下面的常量）
 
 // ---------------------------------------------------------------------------
 // .data 全局槽：用 AOB 现算绝对地址
@@ -406,19 +425,6 @@ constexpr char kAob_VertexSizes[] =
 constexpr char kAob_VBList[] =
 	"48 83 EC 48 44 0F B7 C1 | 4C 8D 15 xx xx xx xx";
 
-inline uintptr_t ResolveExeDataSlot(HookAPI* api, HookImageId image, const char* aob,
-	uint32_t index, uintptr_t fallbackRva) {
-	if (api && image != kHookImageInvalid && aob && *aob) {
-		if (void* p = ResolveDataByAob(api, image, aob, index)) {
-			return reinterpret_cast<uintptr_t>(p);
-		}
-	}
-	// 兜底：AOB 没命中（跨版本失效）时退回旧 RVA。
-	// 注意这在版本不一致时是错的，但它至少不会比原来更糟，
-	// 且调用点全部有 IsReadableRange 保护。
-	return fallbackRva;
-}
-
 // ---------------------------------------------------------------------------
 // 函数取址：ResolveByRva 主路径 + AOB 兜底（已废弃：函数定位由 loader 匹配完成）
 //
@@ -426,9 +432,56 @@ inline uintptr_t ResolveExeDataSlot(HookAPI* api, HookImageId image, const char*
 // 对某些函数又会"校正到入口附近"（可读但偏移变），两种情况都不会报错。
 // 所以每个目标都配一条 AOB，主路径拿不到就扫特征码。
 // ---------------------------------------------------------------------------
+// 把 AOB 文本的前 n 个字节解析成"必配字节 + 通配掩码"，用于入口确认。
+// 只取开头 8 字节（够区分函数序言）；遇到 wildcard 位置就停（那之后无法逐字节比）。
+static bool AobHeadMatch(const uint8_t* at, const char* aob, size_t maxLen) {
+	if (!at || !aob || !*aob) return false;
+	size_t checked = 0;
+	const char* p = aob;
+	while (*p && checked < maxLen) {
+		while (*p == ' ' || *p == '|' || *p == '\t') ++p;
+		if (!*p) break;
+		if (p[0] == 'x' && p[1] == 'x') return true;   // 通配：确认到此为止
+		auto nib = [](char c) -> int {
+			if (c >= '0' && c <= '9') return c - '0';
+			if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+			if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+			return -1;
+		};
+		const int hi = nib(p[0]), lo = nib(p[1]);
+		if (hi < 0 || lo < 0) return true;             // 格式不认识：不做否定结论
+		if (at[checked] != static_cast<uint8_t>((hi << 4) | lo)) return false;
+		++checked;
+		p += 2;
+	}
+	return true;
+}
+
 inline void* ResolveExeFn(HookAPI* api, HookImageId image, uintptr_t rva) {
 	if (!api || image == kHookImageInvalid) return nullptr;
-	if (void* p = api->ResolveByRva(image, rva)) return p;
+
+	const TerrainRebakeAob* entry = nullptr;
+	for (const auto& s : kTerrainRebakeAobs) {
+		if (s.rva == rva) { entry = &s; break; }
+	}
+
+	// 主路径：ResolveByRva 走 SymbolMatch 跨版本矫正。
+	// 但返回非空**不等于**它就是这个函数：Loader 在"头身份相同"时走恒等短路
+	// （CorrectRvaLocked 的 if (ctx.identical) return oldRva;），把旧 RVA 原样返回。
+	// 而 DX11 / DX12 的同一函数 RVA 并不相同（实测三个地形入口在 DX12 上分别落在
+	// 其它函数 +129 / +1425 / +7664 处），此时拿到的是"别的函数中段"这种可读地址。
+	// 所以先用该站点 AOB 的开头必配字节做入口确认，不符再走 AOB 兜底。
+	if (void* p = api->ResolveByRva(image, rva)) {
+		const bool hasAob = entry && entry->aob && *entry->aob;
+		if (!hasAob || AobHeadMatch(reinterpret_cast<const uint8_t*>(p), entry->aob, 8)) {
+			return p;
+		}
+		if (api->IsDebugLogEnabled()) {
+			api->Log("[TerrainRebake] RVA 0x%X 主路径返回 %p 但入口字节不符（变体布局不同），改走 AOB",
+				static_cast<unsigned>(rva), p);
+		}
+	}
+
 	for (const auto& s : kTerrainRebakeAobs) {
 		if (s.rva != rva) continue;
 		void* hit = nullptr;
@@ -437,7 +490,7 @@ inline void* ResolveExeFn(HookAPI* api, HookImageId image, uintptr_t rva) {
 		}
 		if (!hit) return nullptr;
 		if (api->IsDebugLogEnabled()) {
-			api->Log("[TerrainRebake] RVA 0x%X 主路径失败，AOB 定位到 %p (%s)",
+			api->Log("[TerrainRebake] RVA 0x%X 主路径不可用，AOB 定位到 %p (%s)",
 				static_cast<unsigned>(rva), hit, s.name);
 		}
 		return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hit) + s.delta);
@@ -455,8 +508,6 @@ inline void* ResolveExeFn(HookAPI* api, HookImageId image, uintptr_t rva) {
 // CreateVBAtHandle 把 [extra+0]=ByteWidth、[extra+4]=Usage 写进去。
 // Usage: 0=IMMUTABLE(UpdateSubresource 静默失败) 1=DEFAULT(可更新) 2=DYNAMIC
 // ---------------------------------------------------------------------------
-// 静态 RVA，仅作 AOB 失效时的兜底；正常路径由 kAob_VBList 现算（见 ResolveExeDataSlot）。
-constexpr uintptr_t kRvaVBList = 0x2B92200;
 // m_VBList 的实际绝对地址（Init 时解析；0 = 未解析）
 static uintptr_t g_vbListAddr = 0;
 // g_TerrainContext 的实际绝对地址
@@ -572,10 +623,10 @@ void* __fastcall Detour_GetCellRenderData(void* cellManager, int64_t coord) {
 	// 不需要玩家手动 SetTerrainType，开机即得。
 	{
 		static bool gridLogged = false;
-		if (!gridLogged && g_exeBase && g_api && (kVerboseLog && g_api->IsDebugLogEnabled())) {
+		if (!gridLogged && g_terrainContextAddr && g_api && (kVerboseLog && g_api->IsDebugLogEnabled())) {
 			gridLogged = true;
 			void* const ug = *reinterpret_cast<void* const*>(
-				reinterpret_cast<char*>(g_exeBase + kRvaTerrainContext) +
+				reinterpret_cast<char*>(g_terrainContextAddr) +
 				kOffContextToUpdateGrid);
 			if (ug && IsReadableRange(ug, 0x11B0)) {
 				const int32_t gi = *reinterpret_cast<const int32_t*>(
@@ -674,7 +725,9 @@ void* __fastcall Detour_GetCellRenderData(void* cellManager, int64_t coord) {
 	}
 	// 【高密度网格】目标格：把 desc[0] 指向自建网格。引擎会在烘焙/编辑时重置这些字段，
 	// 所以每次返回前都检查一次（只有指针相等的格才进这个分支，开销可忽略）。
-	if (g_denseDesc0Active && g_denseVB && coord == g_denseCoord) {
+	// rd 可能为空：g_origGetCellRenderData 对非法坐标返回 null，
+	// 而这里紧接着就要按 dr + 0xAC 取值，空指针会直接崩。
+	if (rd && g_denseDesc0Active && g_denseVB && coord == g_denseCoord) {
 		char* const dr = static_cast<char*>(rd);
 		const unsigned short curVB =
 			*reinterpret_cast<const unsigned short*>(dr + 44 + 0xAC);
@@ -776,7 +829,6 @@ static HexWeightsFn g_hexWeights = nullptr;
 //      再用 LockAndFillStaticVB(handle, 新数据) 填进去，替换 CellRenderData 的 handle；
 //   2) 或者在 hook 里直接把 pData 换成 nullptr 建 DEFAULT buffer，再自己填。
 constexpr uintptr_t kRvaCreateVB = 0x948C40;
-constexpr uintptr_t kRvaVertexSizes = 0x2D03C40;   // 兜底 RVA；正常走 kAob_VertexSizes 现算（见 ResolveExeDataSlot）
 
 typedef unsigned short(__fastcall* CreateVBFn)(
 	unsigned eType, unsigned format, unsigned nVertices, const void* pData,
@@ -1312,9 +1364,10 @@ static void RequestHeightEdit(int32_t cx, int32_t cy, float delta, int32_t terra
 static void ConsumeHeightEdit(void) {
 	if (!g_heightReq.active) return;
 	g_heightReq.active = 0;
-	if (!g_heightApplyEnabled || !g_exeBase) return;
+	if (!g_heightApplyEnabled || !g_terrainContextAddr) return;
+	if (!IsReadableRange(reinterpret_cast<char*>(g_terrainContextAddr), 0x40)) return;
 	void* const ug = *reinterpret_cast<void* const*>(
-		reinterpret_cast<char*>(g_exeBase + kRvaTerrainContext) + kOffContextToUpdateGrid);
+		reinterpret_cast<char*>(g_terrainContextAddr) + kOffContextToUpdateGrid);
 	if (!ug) return;
 	if (g_api && (kVerboseLog && g_api->IsDebugLogEnabled())) {
 		g_api->Log("[TerrainRebake] ConsumeHeightEdit: cell(%d,%d) delta=%.2f",
@@ -1380,8 +1433,10 @@ typedef void(__fastcall* HexWeightsFn)(const float* frac, float* w, int* off);
 //   TerrainContext::Startup 里: mov rcx,[r15+8] / add rcx,180h / call Sampler::Startup
 //   => Sampler = *(g_TerrainContext + 8) + 0x180        （+8 就是 m_pUpdateGrid）
 static void* GetTerrainSampler() {
-	if (!g_exeBase) return nullptr;
-	const char* const ctx = reinterpret_cast<const char*>(g_exeBase + kRvaTerrainContext);
+	// TerrainContext 是 .data 全局，只能用 AOB 解析（SymbolMatch 只索引 .pdata）。
+	// 早期这里写 g_exeBase + kRvaTerrainContext：DX11 恰好对上，DX12 差 226,944 字节。
+	if (!g_terrainContextAddr) return nullptr;
+	const char* const ctx = reinterpret_cast<const char*>(g_terrainContextAddr);
 	if (!IsReadableRange(const_cast<char*>(ctx), 16)) return nullptr;
 	char* const ug = *reinterpret_cast<char* const*>(const_cast<char*>(ctx) + 8);
 	if (!ug || !IsReadableRange(ug, 0x200)) return nullptr;
@@ -1914,7 +1969,8 @@ static bool BuildRefinedCell(void* rd, int64_t cellCoord, void* cellManager,
 	const HillsTypeCopy* hillType = nullptr;
 	if (es && elemHS > 0.0f && g_hillsTypeCount && !g_hillsCapturing) {
 		float bestWmul = -1.0f;
-		for (unsigned t = 0; t < g_hillsTypeCount; ++t) {
+		const unsigned scan = g_hillsTypeCount < kMaxHillsTypes ? g_hillsTypeCount : kMaxHillsTypes;
+		for (unsigned t = 0; t < scan; ++t) {
 			const HillsTypeCopy& c = g_hillsTypes[t];
 			if (!c.et.pix || c.et.W == 0 || c.et.H == 0 || c.et.stride < c.et.W) continue;
 			if (std::fabs(c.et.hs * 255.0f - elemHS) > 0.5f) continue;
@@ -2773,7 +2829,7 @@ static void DebugPitCell(void* rd, int64_t coord, void* cm, int32_t cx, int32_t 
 		if (s_pick < 0 && g_hillsTypeCount > 0) {
 			float best = -1e9f;
 			int bestIdx = -1;
-			for (unsigned t = 0; t < g_hillsTypeCount && t < 16; ++t) {
+			for (unsigned t = 0; t < g_hillsTypeCount && t < kMaxHillsTypes; ++t) {
 				const HillsTypeCopy& c = g_hillsTypes[t];
 				if (!c.et.pix || !c.et.W || !c.et.H) continue;
 				const float hc = HillsTargetWorld(&c, g_plotWorldX, g_plotWorldY);
@@ -3198,8 +3254,11 @@ bool ApplyCellHeightEdit(void* updateGrid, int32_t cx, int32_t cy, float delta, 
 		// 坑才会拼成完整六边形（单格只能挖出约 1/4）。
 		for (int32_t dy = -1; dy <= 1; ++dy) {
 			for (int32_t dx = -1; dx <= 1; ++dx) {
-				const int32_t nx = cx + dx;
-				const int32_t ny = cy + dy;
+				int32_t nx = cx + dx;
+				int32_t ny = cy + dy;
+				// ±1 之后可能落到网格边界外（0-1 或 w），必须归一化 ——
+				// GetCellRenderData 不做边界检查，越界会读到别的格并写坏它的数据。
+				NormalizeCellCoord(updateGrid, &nx, &ny);
 				const int64_t nc = static_cast<int64_t>(nx) | (static_cast<int64_t>(ny) << 32);
 				void* const rd2 = g_getCellRenderData(cm, nc);
 				if (!rd2 || !IsReadableRange(rd2, 944)) continue;
@@ -3301,8 +3360,9 @@ bool ApplyCellHeightEdit(void* updateGrid, int32_t cx, int32_t cy, float delta, 
 			for (int32_t dy = -1; dy <= 1; ++dy) {
 				for (int32_t dx = -1; dx <= 1; ++dx) {
 					if (dx == 0 && dy == 0) continue;   // 中心格已经处理过
-					const int32_t nx = cx + dx;
-					const int32_t ny = cy + dy;
+					int32_t nx = cx + dx;
+					int32_t ny = cy + dy;
+					NormalizeCellCoord(updateGrid, &nx, &ny);   // 边界外坐标必须绕回，否则越界读写
 					void* const nrd = g_getCellRenderData(cm,
 						static_cast<int64_t>(nx) | (static_cast<int64_t>(ny) << 32));
 					if (!nrd || !IsReadableRange(nrd, 944)) continue;
@@ -3659,6 +3719,16 @@ static void FreeHillsET(HillsETCopy& e) {
 	e.pixBytes = 0;
 }
 
+// 权重图副本的生命周期与 ET 像素副本一致：每次 CaptureHillsPass 重跑都会重新 malloc，
+// 覆盖前必须先释放，否则每帧泄漏一份（单份上限 4MB）。
+static void FreeHillsWeight(HillsTypeCopy& c) {
+	if (c.wPix) { std::free(c.wPix); c.wPix = nullptr; }
+	c.wBytes = 0;
+	c.wStride = 0;
+	c.wW = 0;
+	c.wH = 0;
+}
+
 // 读 48B ET 描述符并拷贝像素。描述符可能在临时内存里，只现场读+拷贝，不缓存指针。
 static void CaptureHillsET(HillsETCopy& out, const void* et) {
 	FreeHillsET(out);
@@ -3697,13 +3767,17 @@ static void CaptureHillsPass(void* pass) {
 	const unsigned cnt = *reinterpret_cast<const unsigned*>(static_cast<char*>(pass) + 40);
 	void* const recBase = *reinterpret_cast<void* const*>(static_cast<char*>(pass) + 48);
 	const float elemBase = *reinterpret_cast<const float*>(static_cast<char*>(pass) + 160);
-	if (cnt == 0 || cnt > 32 || !recBase || !IsReadableRange(recBase, 64ull * cnt)) {
+	// 上限必须是 g_hillsTypes 的容量（16），不是 32 —— 下面的循环直接按 cnt 写数组。
+	if (cnt == 0 || cnt > kMaxHillsTypes || !recBase || !IsReadableRange(recBase, 64ull * cnt)) {
 		if (g_api) g_api->Log("[TerrainRebake] HILLS capture: bad count=%u rec=%p", cnt, recBase);
 		return;
 	}
 	g_hillsElemBase = (elemBase > 0.1f && elemBase < 100.0f) ? elemBase : 3.5f;
 	InterlockedExchange(&g_hillsCapturing, 1);
-	for (unsigned t = 0; t < 16; ++t) FreeHillsET(g_hillsTypes[t].et);
+	for (unsigned t = 0; t < kMaxHillsTypes; ++t) {
+		FreeHillsET(g_hillsTypes[t].et);
+		FreeHillsWeight(g_hillsTypes[t]);
+	}
 	g_hillsTypeCount = 0;
 	for (unsigned t = 0; t < cnt; ++t) {
 		const char* const blk = static_cast<const char*>(recBase) + 64ull * t;
@@ -3719,7 +3793,7 @@ static void CaptureHillsPass(void* pass) {
 		c.fnRva = 0;
 		CaptureHillsET(c.et, desc);
 		// 权重图：+0 像素、+8 stride、+20 W、+24 H（官方 v81 = texel/255）
-		c.wPix = nullptr; c.wBytes = 0; c.wStride = 0; c.wW = 0; c.wH = 0;
+		FreeHillsWeight(c);   // 覆盖前先释放上一份副本（本函数每帧都可能重跑）
 		if (wmap && IsReadableRange(wmap, 32)) {
 			void* const wp = *reinterpret_cast<void* const*>(wmap);
 			const unsigned ws = *reinterpret_cast<const unsigned*>(static_cast<char*>(wmap) + 8);
@@ -3770,7 +3844,7 @@ static __int64 __fastcall Detour_ElemBuild(__int64 self, __int64 a2, __int64 a3,
 		if (pass && IsReadableRange(static_cast<char*>(pass) + 40, 16)) {
 			const unsigned cnt = *reinterpret_cast<const unsigned*>(static_cast<char*>(pass) + 40);
 			void* const rec = *reinterpret_cast<void* const*>(static_cast<char*>(pass) + 48);
-			if (cnt > 0 && cnt <= 32 && rec) {
+			if (cnt > 0 && cnt <= kMaxHillsTypes && rec) {
 				CaptureHillsPass(pass);
 				if (g_hillsTypeCount > 0) {
 					InterlockedExchange(&g_elemBuildCaptured, 1);
@@ -3927,13 +4001,7 @@ static void HandleTerrainRefresh(const void* data, size_t len) {
 	}
 	// GetCellRenderData 内部是 data + 944*(x + w*y)，完全不做边界检查，
 	// 所以这里必须按真实网格取模，否则读到别的格甚至越界。
-	if (ug && IsReadableRange(static_cast<char*>(ug) + kOffUpdateGridToCellMgr, 12)) {
-		const char* const mgr = static_cast<const char*>(ug) + kOffUpdateGridToCellMgr;
-		const uint32_t gw = *reinterpret_cast<const uint32_t*>(mgr);
-		const uint32_t gh = *reinterpret_cast<const uint32_t*>(mgr + 4);
-		if (gw > 0 && gw <= 4096) cellX = static_cast<int32_t>(static_cast<uint32_t>(cellX) % gw);
-		if (gh > 0 && gh <= 4096) cellY = static_cast<int32_t>(static_cast<uint32_t>(cellY) % gh);
-	}
+	NormalizeCellCoord(ug, &cellX, &cellY);
 	if (g_api && (kVerboseLog && g_api->IsDebugLogEnabled())) {
 		g_api->Log("[TerrainRebake] refresh: plot(%d,%d)->cell(%d,%d) map=%s tType=%d old=%d",
 			static_cast<int>(x), static_cast<int>(y),
@@ -4274,13 +4342,14 @@ void TerrainRebake_Init(HookAPI* api) {
 	// .data 全局：SymbolMatch 只索引 .pdata，.data 的旧 RVA 一律返回 0，
 	// 所以必须用 AOB 现算（三个槽的 AOB 都在旧新版上验证过唯一、解出同一目标）。
 	// -----------------------------------------------------------------------
-	g_terrainContextAddr =
-		ResolveExeDataSlot(api, image, kAob_TerrainContext, 1, kRvaTerrainContext);
-	g_vbListAddr =
-		ResolveExeDataSlot(api, image, kAob_VBList, 2, kRvaVBList);   // index=2 = VB（1 是 IB）
-	const uintptr_t vertexSizesAddr =
-		ResolveExeDataSlot(api, image, kAob_VertexSizes, 1, kRvaVertexSizes);
-	g_vertexSizes = reinterpret_cast<const unsigned*>(vertexSizesAddr);
+	// 解不出就是 nullptr，绝不再回退到"未校验的旧 RVA"—— 那样调用方会拿到一个
+	// 看似有效、实际指向别处的地址，紧接着解引用就崩。功能整体降级比误用地址更安全。
+	g_terrainContextAddr = reinterpret_cast<uintptr_t>(
+		ResolveDataByAob(api, image, kAob_TerrainContext, 1));
+	g_vbListAddr = reinterpret_cast<uintptr_t>(
+		ResolveDataByAob(api, image, kAob_VBList, 2));   // index=2 = VB（1 是 IB）
+	g_vertexSizes = reinterpret_cast<const unsigned*>(
+		ResolveDataByAob(api, image, kAob_VertexSizes, 1));
 	// 高度重建要交给引擎释放缓冲区，必须用 exe 自己的对齐分配器
 	// （本 DLL 是 /MT 静态 CRT，Platform::Free 走的是 exe 的 _aligned_free）。
 	// 这是 .text 函数，下面统一走 ResolveByRva。
@@ -4293,7 +4362,7 @@ void TerrainRebake_Init(HookAPI* api) {
 	//
 	// 全局数据（m_VBList / m_TerrainContext / g_VertexSizes）是另一回事：
 	// SymbolMatch 只索引 .pdata（代码），.data 的 RVA 它一律返回 0，
-	// 所以那几个必须用 AOB 现算（见 kAob_* 与 ResolveExeDataSlot）。
+	// 所以那几个必须用 AOB 现算（见 kAob_* 与上面的 ResolveDataByAob 调用）。
 	//
 	// 下面全部是 .text 里的函数，改走 ResolveByRva 由 Loader 做跨版本校正；
 	// 解析失败就是 nullptr，调用点自带空判断（fail-closed）。
@@ -4457,7 +4526,10 @@ void TerrainRebake_Init(HookAPI* api) {
 void TerrainRebake_Shutdown() {
 	g_origHillsInit = nullptr;
 	g_origHillsExec = nullptr;
-	for (unsigned t = 0; t < 16; ++t) FreeHillsET(g_hillsTypes[t].et);
+	for (unsigned t = 0; t < kMaxHillsTypes; ++t) {
+		FreeHillsET(g_hillsTypes[t].et);
+		FreeHillsWeight(g_hillsTypes[t]);
+	}
 	for (unsigned i = 0; i < 5; ++i) FreeHillsET(g_flatET[i]);
 	g_hillsTypeCount = 0;
 	g_getCellRenderData = nullptr;
