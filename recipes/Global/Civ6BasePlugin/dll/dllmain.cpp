@@ -63,7 +63,15 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 	}
 
 	UnlockModelLimit_Init(api);
-	TerrainRebake_Init(api);
+	// TerrainRebake 暂时停用（见 TerrainRebake.h 顶部的开关说明）。
+	//
+	// 原因：它的 resolveFn() 还用着单份 DX11 的 RVA 常量（kRvaHexWeights /
+	// kRvaLockDynamicVB / kRvaAddRefVB / kRvaGetWorldHeight 等十余个），
+	// 而这些地址在 DX12 里全部落在**别的函数中段**（已用 PE + IDA 逐个核对）。
+	// DX12 下如果真的走到这些路径，就是跳进函数中间执行。
+	//
+	// 恢复条件：那批常量改成能区分变体的形式之后，再把下面两行放开。
+	// TerrainRebake_Init(api);
 	return 1;
 }
 
@@ -74,7 +82,10 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 // 完成消息注册，所以这里只需实现这个导出。
 extern "C" __declspec(dllexport)
 void OnMessage(const char* topic, const void* data, size_t len) {
-	TerrainRebake_OnMessage(topic, data, len);
+	// 与 TerrainRebake_Init 一同停用：HandleTerrainRefresh 里没有 g_api 判空，
+	// 未 Init 就直接收消息会解引用空指针。恢复时两处一并放开。
+	(void)topic; (void)data; (void)len;
+	// TerrainRebake_OnMessage(topic, data, len);
 }
 
 BOOL APIENTRY DllMain(HMODULE, DWORD, LPVOID) {
