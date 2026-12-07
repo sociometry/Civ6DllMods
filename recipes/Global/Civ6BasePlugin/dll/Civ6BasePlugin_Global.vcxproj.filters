@@ -16,8 +16,11 @@
 		<Filter Include="BugFix">
 			<UniqueIdentifier>{3F8C2D64-9B1A-4E07-8C25-6A9D4F1B7E30}</UniqueIdentifier>
 		</Filter>
-		<Filter Include="APIExtension">
+		<Filter Include="NewFeature">
 			<UniqueIdentifier>{8D4A1F73-2C6E-4B98-9A31-5E7C0B2D6F84}</UniqueIdentifier>
+		</Filter>
+		<Filter Include="NewFeature\LuaAPI">
+			<UniqueIdentifier>{A1C4E892-3F6B-4D27-9E05-7B2D8F1A6C43}</UniqueIdentifier>
 		</Filter>
 	</ItemGroup>
 	<ItemGroup>
@@ -33,17 +36,14 @@
 		<ClInclude Include="BugFix\UnlockModelLimit\UnlockModelLimit_Dx12_Sites.h">
 			<Filter>BugFix</Filter>
 		</ClInclude>
-		<ClInclude Include="APIExtension\ModConfig\MiniJson.h">
-			<Filter>APIExtension</Filter>
+		<ClInclude Include="NewFeature\LuaAPI\ModConfig\MiniJson.h">
+			<Filter>NewFeature\LuaAPI</Filter>
 		</ClInclude>
-		<ClInclude Include="APIExtension\ModConfig\ModConfig.h">
-			<Filter>APIExtension</Filter>
+		<ClInclude Include="NewFeature\LuaAPI\ModConfig\ModConfig.h">
+			<Filter>NewFeature\LuaAPI</Filter>
 		</ClInclude>
-		<ClInclude Include="APIExtension\ModConfig\ModConfigCore.h">
-			<Filter>APIExtension</Filter>
-		</ClInclude>
-		<ClInclude Include="HookAPI.h">
-			<Filter>头文件</Filter>
+		<ClInclude Include="NewFeature\LuaAPI\ModConfig\ModConfigCore.h">
+			<Filter>NewFeature\LuaAPI</Filter>
 		</ClInclude>
 		<ClInclude Include="framework.h">
 			<Filter>头文件</Filter>
@@ -59,8 +59,8 @@
 		<ClCompile Include="BugFix\UnlockModelLimit\UnlockModelLimit_Dx12.cpp">
 			<Filter>BugFix</Filter>
 		</ClCompile>
-		<ClCompile Include="APIExtension\ModConfig\ModConfig.cpp">
-			<Filter>APIExtension</Filter>
+		<ClCompile Include="NewFeature\LuaAPI\ModConfig\ModConfig.cpp">
+			<Filter>NewFeature\LuaAPI</Filter>
 		</ClCompile>
 		<ClCompile Include="dllmain.cpp">
 			<Filter>源文件</Filter>

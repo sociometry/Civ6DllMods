@@ -32,7 +32,7 @@
 #include <cstdint>
 #include <algorithm>
 
-// 站点 AOB 表（可选生成物）：存在时给所有 patch 站点启用 AOB 兜底。
+// 站点 AOB 表（可选生成物）：存在时给所有 patch 站点启用 AOB 兜底（已废弃：函数定位由 loader 匹配完成）。
 #if __has_include("UnlockModelLimit_Dx12_Sites.h")
 #include "UnlockModelLimit_Dx12_Sites.h"
 #define DX12_HAS_SITE_AOB 1
@@ -47,7 +47,7 @@ namespace {
 // ===========================================================================
 // DX12 分支
 // ===========================================================================
-// 依据：docs/DX12_UNLOCKMODELLIMIT_ANALYSIS.md（IDA 实机取证）。
+// 依据：docs/analysis/DX12_UNLOCKMODELLIMIT_ANALYSIS.md（IDA 实机取证；该目录不入库）。
 //
 // DX12 与 DX11 是两份不同的二进制，ResourceList 布局【完全不同】：
 //
@@ -84,7 +84,7 @@ static const int ORIG_LIMIT = 8192;
 namespace dx12 {
 
 // ---- 列表基址：运行期解析（见 dx12_ResolveListBases）----
-// .data 段的绝对地址 PdataMatch 校正不了（.pdata 只覆盖函数），所以不能写死 RVA。
+// .data 段的绝对地址 SymbolMatch 校正不了（.pdata 只覆盖函数），所以不能写死 RVA。
 // 改成从引用列表的 lea 指令里解 disp32：位置随版本变，指令序列不变。
 inline uint64_t g_ibListVA = 0;
 inline uint64_t g_vbListVA = 0;
@@ -110,12 +110,12 @@ constexpr uint32_t kSpiOffRefCount   = 0x0080;
 // ---- 上限字节补丁（全部写"立即数第 2 字节"）----
 // IB/VB: cmp eax,2000h / mov edx,2000h / mov r8d,2000h  -> 4000h
 // SPI  : cmp eax,4000h / mov edx,4000h / mov r8d,4000h  -> 8000h
-constexpr uintptr_t kPatchIBCmp      = 0x940C3F;   // 原 0x20 -> 0x40
-constexpr uintptr_t kPatchIBMovEdx   = 0x940C6E;   // 原 0x20 -> 0x40
-constexpr uintptr_t kPatchIBMovR8d   = 0x940CD4;   // 原 0x20 -> 0x40（41 B8 前缀，故 +3）
-constexpr uintptr_t kPatchSPICmp     = 0x9412CF;   // 原 0x40 -> 0x80
-constexpr uintptr_t kPatchSPIMovEdx  = 0x9412FE;   // 原 0x40 -> 0x80
-constexpr uintptr_t kPatchSPIMovR8d  = 0x941364;   // 原 0x40 -> 0x80（41 B8 前缀，故 +3）
+constexpr uintptr_t kPatchIBCmp      = 0x941A4F;   // 原 0x20 -> 0x40
+constexpr uintptr_t kPatchIBMovEdx   = 0x941A7E;   // 原 0x20 -> 0x40
+constexpr uintptr_t kPatchIBMovR8d   = 0x941AE4;   // 原 0x20 -> 0x40（41 B8 前缀，故 +3）
+constexpr uintptr_t kPatchSPICmp     = 0x9420DF;   // 原 0x40 -> 0x80
+constexpr uintptr_t kPatchSPIMovEdx  = 0x94210E;   // 原 0x40 -> 0x80
+constexpr uintptr_t kPatchSPIMovR8d  = 0x942174;   // 原 0x40 -> 0x80（41 B8 前缀，故 +3）
 
 // ---- 4 个 hook 站点（与 DX11 对应站点逐字节同码）----
 // IB/VB 两处 detour 的站点、AOB 与跳回点见 dx12_InstallHooks()。
@@ -127,26 +127,26 @@ constexpr uintptr_t kPatchSPIMovR8d  = 0x941364;   // 原 0x40 -> 0x80（41 B8 �
 //   +0x80     m_RefCount[16384]
 //   +0xA1128  m_DeleteList   (+0x410 ptr / +0x418 cap / +0x420 count)
 //   +0xA1140  m_RecycleList
-// 判据：m_SPIList 的 Release 用 [rbx+0xA1128h]，而 sub_14094D9B0 用 [rbx+0x8080h]
+// 判据：m_SPIList 的 Release 用 [rbx+0xA1128h]，而 sub_14094E2B0 用 [rbx+0x8080h]
 //       —— 后者是另一个列表（m_ComputeSPIList 一侧），不是 SPI。
 //
-// ① AddRefShaderPackageInstance (sub_1409407E0)：伪基址改写，已有 kSpiSiteAddRef=0x940802 ✓
+// ① AddRefShaderPackageInstance (sub_1409410E0)：伪基址改写，已有 kSpiSiteAddRef=0x941612 ✓
 //    它只服务 m_SPIList（锁是绝对地址 g_SPIList.m_lock），无需分流。
-// ② sub_14094DC20 是 ReleaseShaderPackageInstance 的另一份同名实现，没有任何代码调用者
+// ② sub_14094E520 是 ReleaseShaderPackageInstance 的另一份同名实现，没有任何代码调用者
 //    （xref 只有 data 段），其 refcount 指令（0x94DC61 / 0x94DC6A）不需要 patch。
-// ③ 真正遗漏的：Renderer::Shutdown 的全表清理 sub_1409454D0
+// ③ 真正遗漏的：Renderer::Shutdown 的全表清理 sub_140945DD0
 //    它扫 m_cItems 并读/清 m_RefCount[idx]，而 m_RefCount 已被我们重定向到新数组。
 //    不 patch 的后果：它扫【旧】数组（永远全 0）→ 回收逻辑一次不执行 →
 //    m_DeleteList 永不填充 → 句柄泄漏，最终数组耗尽。
 //    字节：39 ac 86 80 00 00 00   cmp dword [rsi+rax*4+80h], ebp   (disp32 @ +3)
 //          89 ac 86 80 00 00 00   mov dword [rsi+rax*4+80h], ebp   (disp32 @ +3)
-constexpr uintptr_t kSpiShutCmp = 0x945503;
-constexpr uintptr_t kSpiShutMov = 0x945513;
+constexpr uintptr_t kSpiShutCmp = 0x946313;
+constexpr uintptr_t kSpiShutMov = 0x946323;
 
-// ④ DX12 退出必崩的根因：IB/VB 版的全表清理 sub_140945160
+// ④ DX12 退出必崩的根因：IB/VB 版的全表清理 sub_140945A60
 //    字节与 SPI 版【完全同构】（连寄存器都一样，纯属巧合）：
-//      0x945193  39 ac 86 80 00 00 00   cmp dword [rsi+rax*4+80h], ebp
-//      0x9451A3  89 ac 86 80 00 00 00   mov dword [rsi+rax*4+80h], ebp
+//      0x945FA3  39 ac 86 80 00 00 00   cmp dword [rsi+rax*4+80h], ebp
+//      0x945FB3  89 ac 86 80 00 00 00   mov dword [rsi+rax*4+80h], ebp
 //    形态是 ModRM+SIB 的【硬编码 disp32】，不是 lea 的 RIP 相对，
 //    所以 dx12_PatchRvaDisp 一个都覆盖不到 —— 之前整整漏了这一对。
 //
@@ -157,72 +157,72 @@ constexpr uintptr_t kSpiShutMov = 0x945513;
 //         8192..m_cItems-1 这一段【从未被写过】，是未初始化的堆垃圾；
 //      4. 垃圾非零 -> 垃圾句柄被推进 m_DeleteList；
 //      5. Reap(0x96E100) 拿垃圾句柄索引 ExtraData -> f50==0
-//         -> sub_140970250 解引用 [0+0x40] -> 0xC0000005。
+//         -> sub_140970C30 解引用 [0+0x40] -> 0xC0000005。
 //    这也解释了诊断里 ExtraData[8192] 的 slotNonZeroDwords=0/28：
 //    该槽位根本没被 CreateVBAtHandle 碰过，句柄是凭空冒出来的。
 // 这两个 RVA 只用于文档/核对，【不打字节补丁】—— 原因见
 //   dx12_InstallShutdownCleanupHook()：两个列表的 disp 不同，一条指令表达不了，
 //   必须在函数入口按 rsi 分流。保留常量是为了让后来人能一眼定位到这两条指令。
-[[maybe_unused]] constexpr uintptr_t kIBVBShutCmp = 0x945193;
-[[maybe_unused]] constexpr uintptr_t kIBVBShutMov = 0x9451A3;
+[[maybe_unused]] constexpr uintptr_t kIBVBShutCmp = 0x945FA3;
+[[maybe_unused]] constexpr uintptr_t kIBVBShutMov = 0x945FB3;
 
-constexpr uintptr_t kSpiHookAdd       = 0x9413A1;   // inc dword [rbx+rcx*4+80h]
-constexpr uintptr_t kSpiHookRelAdd    = 0x94DAC1;   // add dword [rbx+r8*4+80h],-1
-constexpr uintptr_t kSpiHookRelMov    = 0x94DACA;   // mov esi,[rbx+r8*4+80h]
+constexpr uintptr_t kSpiHookAdd       = 0x9421B1;   // inc dword [rbx+rcx*4+80h]
+constexpr uintptr_t kSpiHookRelAdd    = 0x94E8D1;   // add dword [rbx+r8*4+80h],-1
+constexpr uintptr_t kSpiHookRelMov    = 0x94E8DA;   // mov esi,[rbx+r8*4+80h]
 
 // ---- SPI 重定向站点 ----
 // kind0 = lea r64,[rip+disp32] -> mov r64, imm32（7 字节）
 // kind1 = mov r32,[idx*8+disp32]（8 字节，需把 SIB 的 base 去掉变绝对寻址）
-constexpr uintptr_t kSpiSiteCreateSPI    = 0x944A77;   // lea rax, m_SPIList.m_Resources
-constexpr uintptr_t kSpiSiteRenderSurface= 0x95E20A;   // lea rax, m_SPIList.m_Resources
-constexpr uintptr_t kSpiSiteReleaseSPI   = 0x94DD35;   // lea rax, m_SPIList.m_Resources
-constexpr uintptr_t kSpiSiteShutdownRes  = 0x97175B;   // lea rcx, m_SPIList.m_Resources
-constexpr uintptr_t kSpiSiteShutdownRef  = 0x97177F;   // sub_140971490(Reset): lea rcx, m_SPIList.m_RefCount
+constexpr uintptr_t kSpiSiteCreateSPI    = 0x945887;   // lea rax, m_SPIList.m_Resources
+constexpr uintptr_t kSpiSiteRenderSurface= 0x95F04A;   // lea rax, m_SPIList.m_Resources
+constexpr uintptr_t kSpiSiteReleaseSPI   = 0x94EB45;   // lea rax, m_SPIList.m_Resources
+constexpr uintptr_t kSpiSiteShutdownRes  = 0x97264B;   // lea rcx, m_SPIList.m_Resources
+constexpr uintptr_t kSpiSiteShutdownRef  = 0x97266F;   // sub_140971E70(Reset): lea rcx, m_SPIList.m_RefCount
 // 注意：这里必须是【lea 指令自身】的地址，不是函数入口。
-//   AddRef（sub_1409407E0）的 lea 在 +0x22 = 0x940802
-//   GetEnum（sub_1409479E0）的 lea 在 +0x3  = 0x9479E3
-constexpr uintptr_t kSpiSiteAddRef       = 0x940802;   // lea rcx, m_SPIList（伪基址 = RefCount-0x80）
-constexpr uintptr_t kSpiSiteGetEnum      = 0x9479E3;   // lea rcx, m_SPIList.m_Resources.m_iPackageID
-// DX11 的 4 个 disp32 站点（0x94ABAC/0x9504FB/0x9506F9/0x950757）在 DX12 收敛为这 1 处：
-constexpr uintptr_t kSpiSitePkgIdDisp    = 0x95C2E3;   // mov eax,[r13+rax*8+0x6C2E904]
+//   AddRef（sub_1409410E0）的 lea 在 +0x22 = 0x941612
+//   GetEnum（sub_1409482E0）的 lea 在 +0x3  = 0x9487F3
+constexpr uintptr_t kSpiSiteAddRef       = 0x941612;   // lea rcx, m_SPIList（伪基址 = RefCount-0x80）
+constexpr uintptr_t kSpiSiteGetEnum      = 0x9487F3;   // lea rcx, m_SPIList.m_Resources.m_iPackageID
+// DX11 的 4 个 disp32 站点（0x94AB3C/0x95048B/0x950689/0x9506E7）在 DX12 收敛为这 1 处：
+constexpr uintptr_t kSpiSitePkgIdDisp    = 0x95D123;   // mov eax,[r13+rax*8+0x6C2E904]
 
 // ---- IB/VB 重定向站点（lea 形态）----
-constexpr uintptr_t kIBRecCreate   = 0x96A4FA;   // CreateIBAtHandle: lea rcx, 记录数组
-constexpr uintptr_t kIBExtCreate   = 0x96A51E;   // CreateIBAtHandle: lea rax, ExtraData
-constexpr uintptr_t kVBRecCreate   = 0x96CD79;   // CreateVBAtHandle: lea rax, 记录数组
-constexpr uintptr_t kVBExtCreate   = 0x96CD88;   // CreateVBAtHandle: lea rax, ExtraData
-constexpr uintptr_t kIBRecRelease  = 0x94A565;   // sub_14094A550: lea rcx, 记录数组
-constexpr uintptr_t kIBExtRelease  = 0x94A553;   // sub_14094A550: lea rcx, ExtraData
-constexpr uintptr_t kVBRecRelease  = 0x94A6C5;   // sub_14094A6B0: lea rcx, 记录数组
-constexpr uintptr_t kVBExtRelease  = 0x94A6B3;   // sub_14094A6B0: lea rcx, ExtraData
+constexpr uintptr_t kIBRecCreate   = 0x96B3EA;   // CreateIBAtHandle: lea rcx, 记录数组
+constexpr uintptr_t kIBExtCreate   = 0x96B40E;   // CreateIBAtHandle: lea rax, ExtraData
+constexpr uintptr_t kVBRecCreate   = 0x96DC69;   // CreateVBAtHandle: lea rax, 记录数组
+constexpr uintptr_t kVBExtCreate   = 0x96DC78;   // CreateVBAtHandle: lea rax, ExtraData
+constexpr uintptr_t kIBRecRelease  = 0x94B375;   // sub_14094AE50: lea rcx, 记录数组
+constexpr uintptr_t kIBExtRelease  = 0x94B363;   // sub_14094AE50: lea rcx, ExtraData
+constexpr uintptr_t kVBRecRelease  = 0x94B4E5;   // sub_14094AFB0: lea rcx, 记录数组
+constexpr uintptr_t kVBExtRelease  = 0x94B4D3;   // sub_14094AFB0: lea rcx, ExtraData
 // Reap 一族是 SIB+无base 形态（49 8D 9C 24 <disp32> / 49 8D BC 24 <disp32>），
 // disp32 本身就是绝对地址，patch 只需改 disp32（4 字节），指令长度不变。
-constexpr uintptr_t kIBRecReap     = 0x96E1ED;   // sub_14096E100: lea rbx, [r12+记录数组]
-constexpr uintptr_t kIBExtReap     = 0x96E1C7;   // sub_14096E100: lea rdi, [r12+ExtraData]
-constexpr uintptr_t kVBRecReap     = 0x96E16D;   // sub_14096E100: lea rbx, [r12+记录数组]
-constexpr uintptr_t kVBExtReap     = 0x96E147;   // sub_14096E100: lea rdi, [r12+ExtraData]
-constexpr uintptr_t kIBRecReset    = 0x971658;   // sub_140971490: lea rcx, 记录数组
-constexpr uintptr_t kVBRecReset    = 0x9715F2;   // sub_140971490: lea rcx, 记录数组
-constexpr uintptr_t kIBRefReset    = 0x971666;   // sub_140971490: lea rcx, m_RefCount
-constexpr uintptr_t kVBRefReset    = 0x971600;   // sub_140971490: lea rcx, m_RefCount
+constexpr uintptr_t kIBRecReap     = 0x96F0DD;   // sub_14096EAE0: lea rbx, [r12+记录数组]
+constexpr uintptr_t kIBExtReap     = 0x96F0B7;   // sub_14096EAE0: lea rdi, [r12+ExtraData]
+constexpr uintptr_t kVBRecReap     = 0x96F05D;   // sub_14096EAE0: lea rbx, [r12+记录数组]
+constexpr uintptr_t kVBExtReap     = 0x96F037;   // sub_14096EAE0: lea rdi, [r12+ExtraData]
+constexpr uintptr_t kIBRecReset    = 0x972548;   // sub_140971E70: lea rcx, 记录数组
+constexpr uintptr_t kVBRecReset    = 0x9724E2;   // sub_140971E70: lea rcx, 记录数组
+constexpr uintptr_t kIBRefReset    = 0x972556;   // sub_140971E70: lea rcx, m_RefCount
+constexpr uintptr_t kVBRefReset    = 0x9724F0;   // sub_140971E70: lea rcx, m_RefCount
 // Reset 里紧跟 lea 的 "mov r8d, <memset 长度>"：长度只覆盖【旧】容量。
 // 重定向后插件数组是 65536 项，不清满会让高索引的引用计数跨局残留。
-constexpr uintptr_t kIBRefResetLen  = 0x97166D;   // mov r8d, 8000h  (= 8192 项)
-constexpr uintptr_t kVBRefResetLen  = 0x971607;   // mov r8d, 8000h  (= 8192 项)
-constexpr uintptr_t kSPIRefResetLen = 0x971786;   // mov r8d, 10000h (= 16384 项)
-// sub_14096C250 的两处：记录数组是 SIB+无base（4D 8D A0 <disp32>），ExtraData 是 RIP 相对（48 8D 05）。
-constexpr uintptr_t kVBRecRelease2 = 0x96C297;   // lea r12, [r8+记录数组]
-constexpr uintptr_t kVBExtRelease2 = 0x96C2AC;   // lea rax, [rip+ExtraData]
+constexpr uintptr_t kIBRefResetLen  = 0x97204D;   // mov r8d, 8000h  (= 8192 项)
+constexpr uintptr_t kVBRefResetLen  = 0x971FE7;   // mov r8d, 8000h  (= 8192 项)
+constexpr uintptr_t kSPIRefResetLen = 0x972166;   // mov r8d, 10000h (= 16384 项)
+// sub_14096CC30 的两处：记录数组是 SIB+无base（4D 8D A0 <disp32>），ExtraData 是 RIP 相对（48 8D 05）。
+constexpr uintptr_t kVBRecRelease2 = 0x96D187;   // lea r12, [r8+记录数组]
+constexpr uintptr_t kVBExtRelease2 = 0x96D19C;   // lea rax, [rip+ExtraData]
 
 // ---- IB/VB："列表基址 + 偏移" 形态（不是绝对地址，xrefs_to 找不到！）----
-// sub_14094A470 (ReleaseIB) / sub_14094A4D0 (ReleaseVB) 里：
+// sub_14094AD70 (ReleaseIB) / sub_14094ADD0 (ReleaseVB) 里：
 //     lea rcx, [rcx+rax*8]     ; rcx = m_IBList, rax = 5*idx
 //     add rcx, 8400h           ; 48 81 C1 00 84 00 00
 // 这里 rcx 最终 = &m_IBList[5*idx + 0x2100]，即【原始】记录数组里的元素。
 // 必须把 imm32 从 0x8400 改成 (新记录数组 - 列表基址)，否则它读原始数组、
 // 而写入方（CreateIBAtHandle）写的是新数组 —— 读到垃圾指针后 memcpy 必崩。
 // ---- AddRefIB/AddRefVB：整个 RefCount 数组必须重定向 ----
-// DX12 的 AddRef（sub_140940790 / sub_140940880）：
+// DX12 的 AddRef（sub_140941090 / sub_140941180）：
 //     lea rcx, m_IBList           <- 必须换成 RefCount 数组基址
 //     lea rcx, [rcx+rax*4]
 //     mov eax, [rcx+80h] / inc / mov [rcx+80h], eax
@@ -230,57 +230,57 @@ constexpr uintptr_t kVBExtRelease2 = 0x96C2AC;   // lea rax, [rip+ExtraData]
 // 新数组 —— 两个数组计数不一致，资源被提前释放或永不释放。
 // （DX11 对应站点 0x9404F2 / 0x9405E2，改成 ref-0x80 的伪基址。）
 // ⚠ 这两处是基址+偏移形式，xrefs_to 找不到，之前的普查也漏了。
-constexpr uintptr_t kIBAddRefBase = 0x9407B2;   // lea rcx, m_IBList
-constexpr uintptr_t kVBAddRefBase = 0x9408A2;   // lea rcx, m_VBList
+constexpr uintptr_t kIBAddRefBase = 0x9415C2;   // lea rcx, m_IBList
+constexpr uintptr_t kVBAddRefBase = 0x9416B2;   // lea rcx, m_VBList
 
 // ---- ReleaseIB/ReleaseVB 的 ExtraData 访问（同样漏了）----
 //     lea rdx, [rcx+58540h]       <- ExtraData 数组基址
 //     mov edi, [rax+rcx+585A8h]   <- ExtraData[idx].field@0x68
-constexpr uintptr_t kIBRelExtBase = 0x94A48C;   // lea rdx, [rcx+58540h]
-constexpr uintptr_t kIBRelExt68   = 0x94A496;   // mov edi, [rax+rcx+585A8h]
-constexpr uintptr_t kVBRelExtBase = 0x94A4EC;   // lea rdx, [rcx+58540h]
-constexpr uintptr_t kVBRelExt68   = 0x94A4F6;   // mov edi, [rax+rcx+585A8h]
+constexpr uintptr_t kIBRelExtBase = 0x94B29C;   // lea rdx, [rcx+58540h]
+constexpr uintptr_t kIBRelExt68   = 0x94B2A6;   // mov edi, [rax+rcx+585A8h]
+constexpr uintptr_t kVBRelExtBase = 0x94B2FC;   // lea rdx, [rcx+58540h]
+constexpr uintptr_t kVBRelExt68   = 0x94B306;   // mov edi, [rax+rcx+585A8h]
 
-// ---- SetVbIb（sub_14095F5E0）里的【记录字段】读取 ----
+// ---- SetVbIb（sub_14095FF10）里的【记录字段】读取 ----
 // 形态：`mov eax, [reg+rsi+disp32]`，rsi = imagebase，disp32 = 记录数组内字段的绝对地址。
 // 这些 disp32 指向【原始】记录数组的字段，而 CreateIBAtHandle 写的是【新】数组 —— 必须一起改。
 // ⚠ 这 5 处同样是"xrefs_to 找不到"的形态：它们引用的是记录数组【内部字段】的地址，
 //    而不是数组基址，所以按基址查 xref 会全部漏掉。
-constexpr uintptr_t kIBRecF1C = 0x95F643;   // mov eax,[rcx+rsi+6C7A45Ch]
-constexpr uintptr_t kIBRecF18 = 0x95F653;   // mov eax,[rcx+rsi+6C7A458h]
-constexpr uintptr_t kVBRecF1C = 0x95F6F2;   // mov eax,[rbx+rsi+0F2BD4DCh]
-constexpr uintptr_t kVBRecF18 = 0x95F6FD;   // mov eax,[rbx+rsi+0F2BD4D8h]
-constexpr uintptr_t kVBRecF20 = 0x95F71F;   // mov eax,[rbx+rsi+0F2BD4E0h]
+constexpr uintptr_t kIBRecF1C = 0x960483;   // mov eax,[rcx+rsi+6C7A45Ch]
+constexpr uintptr_t kIBRecF18 = 0x960493;   // mov eax,[rcx+rsi+6C7A458h]
+constexpr uintptr_t kVBRecF1C = 0x960532;   // mov eax,[rbx+rsi+0F2BD4DCh]
+constexpr uintptr_t kVBRecF18 = 0x96053D;   // mov eax,[rbx+rsi+0F2BD4D8h]
+constexpr uintptr_t kVBRecF20 = 0x96055F;   // mov eax,[rbx+rsi+0F2BD4E0h]
 
 // ---- records 数组的【其余字段】读取（f10/f28/f40/f44/f110）----
 // 这些字段的【写入方】走 CreateIBAtHandle 派生出的指针（v5+16 等），
-// 所以只要 0x96A4FA 那处补丁生效，新数组里这些字段就会被正确写入。
+// 所以只要 0x96B3EA 那处补丁生效，新数组里这些字段就会被正确写入。
 // 但【读取方】用的是硬编码绝对地址（如 qword_146C7A450），必须一起改，
-// 否则读旧数组 -> 拿到 0 -> 崩（0x14095FF14 就是实际崩溃点）。
+// 否则读旧数组 -> 拿到 0 -> 崩（0x140960844 就是实际崩溃点）。
 //
 // 字节形态（三种，均可由 dx12_PatchRvaDisp 的增量法处理）：
 //   mov r64, [rbx+idx*8+disp32]   48 8B 94 D3 <disp32>
 //   mov r32, [rbx+idx*8+disp32]   8B 84 C3 <disp32>
 //   mov r32, cs:disp32            8B 05 <disp32>      （无索引，直接绝对）
 //   lea r64, [rip+disp32]         48 8D 1D <disp32>
-constexpr uintptr_t kIBRecF10  = 0x95FF14;   // mov rdx, qword_146C7A450[rbx+rdx*8]  【崩溃点】
-constexpr uintptr_t kVBRecF10  = 0x95FEF7;   // mov rdx, qword_14F2BD4D0[rbx+rdx*8]
-constexpr uintptr_t kIBRecF28  = 0x95D51B;   // mov rax, qword_146C7A468[rbx+rax*8]
-constexpr uintptr_t kVBRecF28  = 0x95D4E1;   // mov eax, qword_14F2BD4E8[rbx+rax*8]
-constexpr uintptr_t kIBRecF40  = 0x95D530;   // mov eax, cs:dword_146C7A480
-constexpr uintptr_t kIBRecF44  = 0x95D527;   // mov eax, cs:dword_146C7A484
-constexpr uintptr_t kVBRecF40  = 0x95D4F5;   // mov eax, cs:dword_14F2BD500
-constexpr uintptr_t kVBRecF44  = 0x95D4EC;   // mov eax, cs:dword_14F2BD504
-// 【不要 patch】kIBRecF110 = 0xF99BD3：这是析构函数的哨兵起跑线（m_DeletionPipe[3].pBlock），
+constexpr uintptr_t kIBRecF10  = 0x960d54;   // mov rdx, qword_146C7A450[rbx+rdx*8]  【崩溃点】
+constexpr uintptr_t kVBRecF10  = 0x960d37;   // mov rdx, qword_14F2BD4D0[rbx+rdx*8]
+constexpr uintptr_t kIBRecF28  = 0x95E35B;   // mov rax, qword_146C7A468[rbx+rax*8]
+constexpr uintptr_t kVBRecF28  = 0x95E321;   // mov eax, qword_14F2BD4E8[rbx+rax*8]
+constexpr uintptr_t kIBRecF40  = 0x95E370;   // mov eax, cs:dword_146C7A480
+constexpr uintptr_t kIBRecF44  = 0x95E367;   // mov eax, cs:dword_146C7A484
+constexpr uintptr_t kVBRecF40  = 0x95E335;   // mov eax, cs:dword_14F2BD500
+constexpr uintptr_t kVBRecF44  = 0x95E32C;   // mov eax, cs:dword_14F2BD504
+// 【不要 patch】kIBRecF110 = 0xF99E13：这是析构函数的哨兵起跑线（m_DeletionPipe[3].pBlock），
 //   不是记录字段。见 dx12_ApplyRedirectPatches 里的说明。
-// 【不要 patch】kVBRecF110 = 0xF99EE3：同上（VB 版析构）。
+// 【不要 patch】kVBRecF110 = 0xF9A123：同上（VB 版析构）。
 
-constexpr uintptr_t kIBRecBaseAdd = 0x94A4A5;   // add rcx, 8400h  (ReleaseIB)
-constexpr uintptr_t kVBRecBaseAdd = 0x94A505;   // add rcx, 8400h  (ReleaseVB)
+constexpr uintptr_t kIBRecBaseAdd = 0x94B2B5;   // add rcx, 8400h  (ReleaseIB)
+constexpr uintptr_t kVBRecBaseAdd = 0x94B315;   // add rcx, 8400h  (ReleaseVB)
 
 // ---- IB/VB 重定向站点（disp32 形态，base 必须去掉）----
-constexpr uintptr_t kIBRecIndex    = 0x95F62A;   // mov rax, rva 记录数组[rsi+rcx*8]
-constexpr uintptr_t kVBIxIndex     = 0x95F6D7;   // mov rax, rva 记录数组[rsi+rcx*8]
+constexpr uintptr_t kIBRecIndex    = 0x96046A;   // mov rax, rva 记录数组[rsi+rcx*8]
+constexpr uintptr_t kVBIxIndex     = 0x960517;   // mov rax, rva 记录数组[rsi+rcx*8]
 
 // ---- 数组容量配置 ----
 // ⚠ 实测：DX12 的 SPI 索引曾达到 40960，超出原先照搬 DX11 的 32768 项。
@@ -329,8 +329,8 @@ static bool dx12_ResolveListBases() {
     // 三个 AddRef 实例（IB / SPI / VB）的 lea 之后 16 字节完全相同，只有 disp32 不同，
     // 按地址升序 + index 区分。
     // 该序列在当前 DX12 里共 5 处命中，按地址升序：
-    //   1 Texture(0x940762)  2 m_IBList(0x9407B2)  3 m_SPIList(0x940802)
-    //   4 Texture(0x940852)  5 m_VBList(0x9408A2)
+    //   1 Texture(0x941062)  2 m_IBList(0x9415C2)  3 m_SPIList(0x941612)
+    //   4 Texture(0x941152)  5 m_VBList(0x9416B2)
     // 目标地址已离线核对：index 2/3/5 分别解析出 IB/SPI/VB 列表基址。
     g_ibListVA = (uint64_t)ResolveDataByAob(g_api, g_exeImage, kAob_AddRefList, 2);
     g_spiListVA = (uint64_t)ResolveDataByAob(g_api, g_exeImage, kAob_AddRefList, 3);
@@ -446,14 +446,18 @@ static bool dx12_InitExtendedArrays() {
 //   而 6 个上限字节补丁照常生效 —— 阈值提到 16384 但数组仍是 8192，
 //   m_RefCount 越界写坏 m_uCurPipe/m_DeletionPipe，DX12 启动即崩。
 //   教训：补丁要么全上，要么全不上，不能"部分生效"。
-// RVA 解析失败时的 AOB 兜底：从生成表里找同 rva 的站点，用指令级特征码重新定位。
+// RVA 解析失败时的 AOB 兜底（已废弃：函数定位由 loader 匹配完成）：从生成表里找同 rva 的站点，用指令级特征码重新定位。
 // 命中后加上 delta（调用侧 rva 与指令起点的差）还原到原来的操作位置。
 // 表不存在或未命中返回 0，调用方按原有失败路径处理（fail-closed）。
 static uint64_t dx12_SiteFallback(uintptr_t rva, const char* name) {
 #if DX12_HAS_SITE_AOB
     for (const auto& site : kDx12SiteAobs) {
         if (site.rva != rva) continue;
-        void* hit = g_api->ResolveByPattern(g_exeImage, site.aob, kSectionText, 1);
+        void* hit = nullptr;
+        if (site.aob && *site.aob) {
+            hit = g_api->ResolveByPattern(g_exeImage, site.aob, kSectionText,
+                site.index ? site.index : 1);
+        }
         if (!hit) return 0;
         g_api->Log("[DX12] %s: RVA 0x%X 失效，AOB 定位到 0x%llX", name,
             (unsigned)rva, (unsigned long long)(uint64_t)hit);
@@ -468,7 +472,7 @@ static uint64_t dx12_SiteFallback(uintptr_t rva, const char* name) {
 // 返回 true = 补丁已写入；false = 该站点未处理（会打印原因）。
 static bool dx12_PatchRvaDisp(uint64_t rva, uint64_t oldTarget, uint64_t newTarget,
                               const char* name) {
-    uint64_t addr = ResolveExe(rva, 16);
+    uint64_t addr = ResolveExe(rva);
     if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
@@ -550,7 +554,7 @@ static bool dx12_PatchRvaDisp(uint64_t rva, uint64_t oldTarget, uint64_t newTarg
 //   lea r64, [base+disp32]          48 8D 8x <disp32>   (mod=10, rm!=100)
 //   mov r32, [base+idx*8+disp32]    8B BC 08 <disp32>   (mod=10, rm=100, SIB)
 static bool dx12_PatchMemDisp(uint64_t rva, int64_t delta, const char* name) {
-    uint64_t addr = ResolveExe(rva, 16);
+    uint64_t addr = ResolveExe(rva);
     if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
@@ -568,8 +572,8 @@ static bool dx12_PatchMemDisp(uint64_t rva, int64_t delta, const char* name) {
     //   0x8C mov [base+disp32], sreg        （未用，但形态相同）
     //   0x83 /0 add r/m32, imm8            ← SPI refcount 自减
     //   0xFF /0 inc r/m32 / /1 dec         ← SPI refcount 自增
-    //   0x39 cmp r/m32, r32                ← sub_1409454D0 的 Shutdown 判零
-    //   0x89 mov r/m32, r32                ← sub_1409454D0 的 Shutdown 清零
+    //   0x39 cmp r/m32, r32                ← sub_140945DD0 的 Shutdown 判零
+    //   0x89 mov r/m32, r32                ← sub_140945DD0 的 Shutdown 清零
     //   0x3B cmp r32, r/m32
     //   0x01 add r/m32, r32 / 0x29 sub / 0x31 xor / 0x21 and / 0x09 or
     //   0x87 xchg
@@ -618,12 +622,12 @@ static bool dx12_PatchMemDisp(uint64_t rva, int64_t delta, const char* name) {
 }
 
 // "add r64, imm32" 形态的重定向（48 81 C1 <imm32>）。
-// 用于 sub_14094A470 / sub_14094A4D0 里的 `add rcx, 8400h`：
+// 用于 sub_14094AD70 / sub_14094ADD0 里的 `add rcx, 8400h`：
 // 该处 rcx 已经是 m_IBList + 5*idx*8，再 +0x8400 得到原始记录数组元素。
 // 把 imm32 改成 (新记录数组 - 列表基址) 即可让它指向插件数组里的同一个元素。
 // imm32 是 sign-extended，负值（减法）也合法。
 static bool dx12_PatchAddImm32(uint64_t rva, int64_t newImm, const char* name) {
-    uint64_t addr = ResolveExe(rva, 16);
+    uint64_t addr = ResolveExe(rva);
     if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
@@ -670,7 +674,7 @@ static bool dx12_PatchAddImm32(uint64_t rva, int64_t newImm, const char* name) {
 // ---------------------------------------------------------------------------
 static bool dx12_PatchMovImm32(uint64_t rva, uint32_t expectImm, uint32_t newImm,
                                const char* name) {
-    uint64_t addr = ResolveExe(rva, 16);
+    uint64_t addr = ResolveExe(rva);
     if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
@@ -728,7 +732,7 @@ static bool dx12_PatchMovImm32(uint64_t rva, uint32_t expectImm, uint32_t newImm
 //   那时新地址可能超过 32 位。本函数只处理 disp32 语义明确的站点。
 static bool dx12_ReplaceInsn(uintptr_t rva, const std::vector<uint8_t>& newBytes,
                              const char* name) {
-    uint64_t addr = ResolveExe(rva, 16);
+    uint64_t addr = ResolveExe(rva);
     if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] replace: RVA 0x%X unavailable (%s)", (unsigned)rva, name);
@@ -798,7 +802,7 @@ static bool dx12_AsmMemInsn(int kind, asmjit::x86::Gp base, asmjit::x86::Gp idx,
 
 // 上限字节补丁
 static void dx12_PatchLimitByte(uintptr_t rva, uint8_t byte, const char* name) {
-    uint64_t addr = ResolveExe(rva, 4);
+    uint64_t addr = ResolveExe(rva);
     if (!addr) addr = dx12_SiteFallback(rva, name);
     if (!addr) {
         g_api->Log("[DX12] RVA 0x%X unavailable (%s)", (unsigned)rva, name);
@@ -829,7 +833,7 @@ static bool dx12_InstallHooks() {
 
     // ---- SPI AddResource / ReleaseResource：已改为 disp32 原地改写 ----
     // 不再需要 hook：DX12 的 m_SPIList 与 m_ComputeSPIList 各有独立的
-    // AddResource/ReleaseResource 函数（sub_140941270 的 prologue 是 mov rbx,rcx，
+    // AddResource/ReleaseResource 函数（sub_140941B70 的 prologue 是 mov rbx,rcx，
     // 且只有一个调用点），rbx 恒为 m_SPIList，disp32 可直接改写。
     // 三条指令的重定向在 dx12_ApplyRedirectPatches() 里完成。
 
@@ -851,9 +855,9 @@ static bool dx12_InstallHooks() {
 // 注意：区分【列表】(IB vs VB) 的 cmp rbx, mVBList 仍必须保留，那是另一回事。
 #define DX12_IBVB_SPLIT 0
     {
-        // 站点解析：RVA 主路径 + AOB 兜底 + 入口字节校验（docs/PLUGIN_GUIDE.md §5.2）
-        static constexpr HookInfo kSiteAdd = HookRva(
-            0x940D11, "FF 84 8B 80 00 00 00 89 73 40 49 8B 5B 10 49 8B 73 18");
+        // 站点解析：RVA 主路径 + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 入口字节校验（docs/PLUGIN_GUIDE.md §5.2）
+        // index=3：该序列在 DX12 里共 9 处命中，第 3 个才是 ID3D11Buffer 那一族的 AddResource。
+        static constexpr HookInfo kSiteAdd = HookRva(0x941b21);
         static const uint8_t kExpectAdd[] = { 0xFF, 0x84, 0x8B, 0x80, 0x00, 0x00, 0x00 };
         const uint64_t hookAddr = ResolveSite(kSiteAdd, kExpectAdd, sizeof(kExpectAdd), "DX12/AddResource");
         const uint64_t jumpAfterInc = hookAddr ? hookAddr + 7 : 0;   // inc 之后 = mov [rbx+0x40],esi
@@ -913,16 +917,16 @@ static bool dx12_InstallHooks() {
 // index >= ORIG_LIMIT 时在新数组上做 add -1 + 读回，然后跳到 0x94D6C2。
 //
 // 指令布局（已用字节验证）：
-//   0x94D6B1  42 83 84 83 80 00 00 00 ff   add dword [rbx+r8*4+80h], -1   (9B)
+//   0x94E4C1  42 83 84 83 80 00 00 00 ff   add dword [rbx+r8*4+80h], -1   (9B)
 //   0x94D6BA  42 8b b4 83 80 00 00 00      mov esi, [rbx+r8*4+80h]        (8B)
 //   0x94D6C2  75 5F                        jnz  -> 依赖 add 产生的 ZF
 // 跳回点 0x94D6C2 = hookAddr+17（两条指令都跳过，因为新数组上已经做完）。
 // trampoline 内含 add+mov 两条原始指令，所以 < LIMIT 分支跳它起点即可，
 // ZF 由 trampoline 里的 add 产生，jnz 语义正确。
     {
-        // 站点解析：RVA 主路径 + AOB 兜底 + 入口字节校验（docs/PLUGIN_GUIDE.md §5.2）
-        static constexpr HookInfo kSiteRel = HookRva(
-            0x94D6B1, "42 83 84 83 80 00 00 00 FF 42 8B B4 83 80 00 00 00 75 5F");
+        // 站点解析：RVA 主路径 + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 入口字节校验（docs/PLUGIN_GUIDE.md §5.2）
+        // index=3：add+mov 序列在 DX12 里共 8 处相同，按地址升序第 3 个是 IB/VB 一族。
+        static constexpr HookInfo kSiteRel = HookRva(0x94E4C1);
         static const uint8_t kExpectRel[] = { 0x42, 0x83, 0x84, 0x83, 0x80, 0x00, 0x00, 0x00, 0xFF };
         const uint64_t hookAddr = ResolveSite(kSiteRel, kExpectRel, sizeof(kExpectRel), "DX12/Release");
         const uint64_t jumpAfterRead = hookAddr ? hookAddr + 17 : 0;  // add+mov 之后 = jnz
@@ -981,9 +985,9 @@ static bool dx12_InstallHooks() {
 }
 
 // ---------------------------------------------------------------------------
-// Shutdown 全表清理 sub_140945160 的修复（DX12 退出必崩的根因）
+// Shutdown 全表清理 sub_140945A60 的修复（DX12 退出必崩的根因）
 // ---------------------------------------------------------------------------
-// 【函数原始形态】0x140945160，size 0xAE，IDA 名为 IBVB_Shutdown：
+// 【函数原始形态】0x140945A60，size 0xAE，IDA 名为 IBVB_Shutdown：
 //
 //   140945160  mov  [rsp+arg_10], rbp
 //   140945165  mov  [rsp+arg_18], rsi
@@ -1052,7 +1056,7 @@ static bool dx12_InstallHooks() {
 //     idx 8350 -> +0x82F8 pipe[2] 内部    (必非零)
 //   这些值被当成句柄推进 m_DeleteList，Reap(0x96E100) 再用它索引 ExtraData，
 //   拿到从未初始化过的槽位（诊断实测 slotNonZeroDwords=0/28），
-//   f50==0 -> sub_140970250 解引用 [0+0x40] -> 0xC0000005。
+//   f50==0 -> sub_140970C30 解引用 [0+0x40] -> 0xC0000005。
 //   这也解释了【只有退出崩】：本函数只在 Shutdown 里被调用。
 //
 // 【hook 方案】入口按 rcx 判定 IB / VB，选对应新数组，然后执行一份
@@ -1062,7 +1066,7 @@ static bool dx12_InstallHooks() {
 // 整函数替换的 hook 一旦回调 trampoline，就会把原始函数体整段跑一遍，
 // 让被替换掉的缺陷重新生效。本修复完全自包含，不需要 original。
 
-// m_DeleteList 的布局（已用 Reap/Reset/sub_14096F4F0 三处交叉验证）：
+// m_DeleteList 的布局（已用 Reap/Reset/sub_14096FED0 三处交叉验证）：
 //   &m_DeleteList      = 列表基址 + 0x58400
 //   pStorage           = +0x58400 + 0x110 = 列表基址 + 0x58510
 //   nCapacity          = +0x58400 + 0x118 = 列表基址 + 0x58518
@@ -1072,10 +1076,10 @@ static constexpr uint32_t kDelPStorage = 0x110;
 static constexpr uint32_t kDelNCap     = 0x118;
 static constexpr uint32_t kDelNCount   = 0x120;
 
-// 说明：原函数在 0x9451C7 调 Vector::RequestAndAppendLinearBlock(0x14094F070) 扩容。
+// 说明：原函数在 0x9451C7 调 Vector::RequestAndAppendLinearBlock(0x14094F970) 扩容。
 // 这里不再调用它 —— 扩容已在本文件内自实现（见下方 kInlineCap 那段），
 // 分配器与引擎析构器使用的 CRT aligned_malloc/aligned_free 同源。
-// 因此本修复对引擎只保留【1 个 RVA 依赖】：hook 目标 0x945160。
+// 因此本修复对引擎只保留【1 个 RVA 依赖】：hook 目标 0x945F70。
 
 static void __fastcall Dx12ShutdownCleanupHook(void* listPtr) {
     using namespace dx12;
@@ -1131,7 +1135,7 @@ static void __fastcall Dx12ShutdownCleanupHook(void* listPtr) {
     //
     // 引擎侧用的就是 CRT 那一套，没有任何私有分配器：
     //   Platform::Alloc(0x98FF60)  == aligned_malloc((bytes+15)&~15, max(16,align))
-    //   析构器(0x140F99EB0)        == 当 nCapacity > 0x80 时 aligned_free(pStorage)
+    //   析构器(0x140F9A0F0)        == 当 nCapacity > 0x80 时 aligned_free(pStorage)
     // 二者底层都是 HeapAlloc/HeapFree(GetProcessHeap())。本 detour 就在游戏进程、
     // 游戏线程里执行，插件（/MT 静态 CRT）的 _aligned_malloc 同样落在进程堆上，
     // 所以"插件分配、引擎释放"是匹配的 —— 不需要再借引擎的分配函数。
@@ -1175,9 +1179,9 @@ static void __fastcall Dx12ShutdownCleanupHook(void* listPtr) {
 
 static bool dx12_InstallShutdownCleanupHook() {
     using namespace dx12;
-    // 函数入口：RVA 主路径 + AOB 兜底 + 序言字节校验（docs/PLUGIN_GUIDE.md §5.2）
-    static constexpr HookInfo kSiteShutdown = HookRva(
-        0x945160, "48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 20 33 ED 48 8B F1 0F B7 FD");
+    // 函数入口：RVA 主路径 + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 序言字节校验（docs/PLUGIN_GUIDE.md §5.2）
+    // index=2：该序言在 DX12 里共 7 处命中，第 2 个才是 IB/VB 版的全表清理。
+    static constexpr HookInfo kSiteShutdown = HookRva(0x945F70);
     static const uint8_t kExpectShutdown[] = {
         0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20 };
     const uint64_t hookAddr = ResolveSite(
@@ -1244,17 +1248,17 @@ static bool dx12_ApplyRedirectPatches() {
     // 整条替换时 disp32 就是 "目标地址 - 基址"，没有中间量可以搞错。
     //
     // 指令形态（exe 原始字节，均 mod=10 带 disp32）：
-    //   0x9413A1  FF 84 8B 80 00 00 00        inc  dword [rbx+rcx*4+0x80]   (7B)
-    //   0x94DAC1  42 83 84 83 80 00 00 00 FF  add  dword [rbx+r8*4+0x80],-1 (9B)
-    //   0x94DACA  42 8B B4 83 80 00 00 00     mov  esi, [rbx+r8*4+0x80]    (8B)
+    //   0x9421B1  FF 84 8B 80 00 00 00        inc  dword [rbx+rcx*4+0x80]   (7B)
+    //   0x94E8D1  42 83 84 83 80 00 00 00 FF  add  dword [rbx+r8*4+0x80],-1 (9B)
+    //   0x94E8DA  42 8B B4 83 80 00 00 00     mov  esi, [rbx+r8*4+0x80]    (8B)
     // 三个站点 rbx 恒为 m_SPIList（各自唯一调用者都显式传 g_SPIList）。
     {
         const int32_t disp = (int32_t)((uint32_t)(spiRef - (uint64_t)spiBase));   // g_pSPIRefCount - m_SPIList
         std::vector<uint8_t> nb;
         // ⚠ 索引寄存器【逐站点不同】，必须按原指令填：
-        //   0x9413A1  inc dword [rbx+rcx*4+80h]         → rcx  (7B, 无 REX)
-        //   0x94DAC1  add dword [rbx+r8 *4+80h],-1      → r8   (9B, 42=REX.B)
-        //   0x94DACA  mov esi,  [rbx+r8 *4+80h]         → r8   (8B, 42=REX.B)
+        //   0x9421B1  inc dword [rbx+rcx*4+80h]         → rcx  (7B, 无 REX)
+        //   0x94E8D1  add dword [rbx+r8 *4+80h],-1      → r8   (9B, 42=REX.B)
+        //   0x94E8DA  mov esi,  [rbx+r8 *4+80h]         → r8   (8B, 42=REX.B)
         // 曾经三个站点共用一个 rcx，结果后两条把 r8 编成了 rcx（长度各少 1 字节，
         // 日志里的 "8/9"、"7/8" 就是铁证）—— refcount 被减在错误的槽位上。
         struct { uintptr_t rva; int kind; asmjit::x86::Gp idx; const char* name; } sites[] = {
@@ -1270,10 +1274,10 @@ static bool dx12_ApplyRedirectPatches() {
     }
 
     // ---- SPI：Shutdown 全表清理的两处 m_RefCount 访问 ----
-    // sub_1409454D0 被 Renderer::Shutdown 调用，遍历 m_cItems 读/清 m_RefCount[idx]。
+    // sub_140945DD0 被 Renderer::Shutdown 调用，遍历 m_cItems 读/清 m_RefCount[idx]。
     // 形态 [rsi+rax*4+0x80]（rsi = m_SPIList），同样改用整条替换：
-    //   0x945503  39 AC 86 80 00 00 00   cmp dword [rsi+rax*4+0x80], ebp
-    //   0x945513  89 AC 86 80 00 00 00   mov dword [rsi+rax*4+0x80], ebp
+    //   0x946313  39 AC 86 80 00 00 00   cmp dword [rsi+rax*4+0x80], ebp
+    //   0x946323  89 AC 86 80 00 00 00   mov dword [rsi+rax*4+0x80], ebp
     {
         const int32_t disp = (int32_t)((uint32_t)(spiRef - (uint64_t)spiBase));
         std::vector<uint8_t> nb;
@@ -1291,7 +1295,7 @@ static bool dx12_ApplyRedirectPatches() {
     // ---- IB/VB：Shutdown 全表清理的 m_RefCount 访问（退出必崩的根因）----
     // 【这里不能打 disp32 补丁，必须用 hook，原因如下】
     //
-    // sub_140945160 只有一个函数体，却被 Renderer::Shutdown 调用两次：
+    // sub_140945A60 只有一个函数体，却被 Renderer::Shutdown 调用两次：
     //   0x950C61  rcx = &m_VBList
     //   0x950C6D  rcx = &m_IBList
     // 两条指令都是 cmp/mov [rsi+rax*4+80h]，rsi = rcx。
@@ -1310,9 +1314,9 @@ static bool dx12_ApplyRedirectPatches() {
     //     idx 8350 -> +0x82F8 = pipe[2] 内部（必非零）
     //   这些值被当成句柄推进 m_DeleteList，Reap 再用它索引 ExtraData，
     //   拿到从未初始化过的槽位（诊断实测 slotNonZeroDwords=0/28），
-    //   f50==0 -> sub_140970250 解引用 [0+0x40] -> 0xC0000005。
+    //   f50==0 -> sub_140970C30 解引用 [0+0x40] -> 0xC0000005。
     //
-    // 这也解释了为什么【只有退出崩】：sub_140945160 只在 Shutdown 里被调用。
+    // 这也解释了为什么【只有退出崩】：sub_140945A60 只在 Shutdown 里被调用。
     if (dx12_InstallShutdownCleanupHook()) ++ok; else ++fail;
 
     // ---- IB/VB ----
@@ -1366,7 +1370,7 @@ static bool dx12_ApplyRedirectPatches() {
     //   → delta = 新ExtraData - 列表基址 - 0x58540
     // 【2026-10-17 修正】原先写成 +0x58540，等价于多跳一个 0x58540（约 3230 项），
     //   ExtraData[idx] 读到 idx+3230 那一项；对局中 ReadbackVB 取到未初始化项，
-    //   +0x50 为 0 → sub_14096D510 里 lock cmpxchg [0] 崩溃（handle 0x1EC2）。
+    //   +0x50 为 0 → sub_14096DEF0 里 lock cmpxchg [0] 崩溃（handle 0x1EC2）。
     {
         const int64_t ibExtDelta = (int64_t)ibExt - (int64_t)ibBase - 0x58540;
         const int64_t vbExtDelta = (int64_t)vbExt - (int64_t)vbBase - 0x58540;
@@ -1396,7 +1400,7 @@ static bool dx12_ApplyRedirectPatches() {
     if (dx12_PatchRvaDisp(kVBRecF40,  vbBase + 0x8440, vbRec + 0x40,  "VB/rec.f40")) ++ok; else ++fail;
     if (dx12_PatchRvaDisp(kVBRecF44,  vbBase + 0x8444, vbRec + 0x44,  "VB/rec.f44")) ++ok; else ++fail;
     // 注意：kIBRecF110 / kVBRecF110 两处【不能】当成记录字段访问来改。
-    //   0xF99BD3 = lea rbx,[m_IBList+0x8510]，0x8510 = m_DeletionPipe[3] 的起跑线；
+    //   0xF99E13 = lea rbx,[m_IBList+0x8510]，0x8510 = m_DeletionPipe[3] 的起跑线；
     //   析构循环每次 -=0x128，三次退到 pipe[2..0]。改起点会让减法落进 records，
     //   把记录数据当堆指针 free。
 

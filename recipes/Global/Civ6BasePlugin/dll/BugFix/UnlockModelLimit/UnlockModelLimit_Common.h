@@ -101,40 +101,32 @@ inline void UnpatchAndForget(uint64_t addr) {
 // exe 内地址解析（RVA -> 绝对地址）。返回 0 表示失败。
 // DX11 与 DX12 的所有地址一律走这张映像，绝不硬编码。
 // ---------------------------------------------------------------------------
-inline uint64_t ResolveExe(uintptr_t rva, size_t span) {
+inline uint64_t ResolveExe(uintptr_t rva) {
     if (!g_api || g_exeImage == kHookImageInvalid) return 0;
-    return (uint64_t)g_api->ResolveByRva(g_exeImage, rva, span);
+    return (uint64_t)g_api->ResolveByRva(g_exeImage, rva);
 }
 
 // ---------------------------------------------------------------------------
 // 站点解析（docs/PLUGIN_GUIDE.md §5.2）：HookInfo 主路径 + AOB 兜底 + 字节校验。
 //
-// 为什么不能只用 ResolveByHookInfo：它的 AOB 兜底只在主路径【返回空】时生效。
-// 跨版本更新时 PdataMatch 可能把旧 RVA 矫正到函数入口附近 —— 地址可读，但
-// 函数内偏移已经变了，要的那条指令不在那儿。这种"主路径成功但落点错误"的情况
-// 不会触发 AOB 兜底，必须由调用方比对期望字节，不符就强制改走 AOB。
+// 为什么要在这里再做一次字节校验：跨版本更新时 SymbolMatch 可能把旧 RVA 矫正到
+// 函数入口附近 —— 地址可读，但要的那条指令不在那个偏移上。这种「主路径成功但
+// 落点错误」ResolveByHookInfo 本身发现不了，只能由调用方比对期望字节。
 //
-// 主路径与 AOB 都要过字节校验；两者都不符返回 0（fail-closed）。
+// AOB 兜底已删除：定位与消歧都内化到 SymbolMatch 的匹配阶段了。
+// 落点字节不符就直接返回 0（fail-closed），不猜。
 // ---------------------------------------------------------------------------
 inline uint64_t ResolveSite(const HookInfo& info, const uint8_t* expect, size_t n,
                             const char* name) {
     if (!g_api || g_exeImage == kHookImageInvalid) return 0;
 
-    const uint64_t addr = (uint64_t)ResolveByHookInfo(g_api, g_exeImage, info, n);
+    const uint64_t addr = (uint64_t)ResolveByHookInfo(g_api, g_exeImage, info);
     if (addr && (!expect || memcmp((const void*)addr, expect, n) == 0)) return addr;
     if (addr) {
-        g_api->Log("[UnlockModelLimit] %s: RVA 落点字节不符 @ 0x%llX，改走 AOB",
+        g_api->Log("[UnlockModelLimit] %s: 落点字节不符 @ 0x%llX",
             name, (unsigned long long)addr);
     }
-    if (info.aob && *info.aob) {
-        void* p = g_api->ResolveByPattern(g_exeImage, info.aob, kSectionText, info.index);
-        if (p && (!expect || memcmp(p, expect, n) == 0)) {
-            g_api->Log("[UnlockModelLimit] %s: AOB 命中 @ 0x%llX", name,
-                (unsigned long long)(uint64_t)p);
-            return (uint64_t)p;
-        }
-    }
-    g_api->Log("[UnlockModelLimit] %s: 站点未定位（RVA + AOB 均失败）", name);
+    g_api->Log("[UnlockModelLimit] %s: 站点未定位", name);
     return 0;
 }
 

@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <algorithm>
 
-// 站点 AOB 表（可选生成物）：存在时给补丁站点启用 AOB 兜底。
+// 站点 AOB 表（可选生成物）：存在时给补丁站点启用 AOB 兜底（已废弃：函数定位由 loader 匹配完成）。
 #if __has_include("UnlockModelLimit_Dx11_Sites.h")
 #include "UnlockModelLimit_Dx11_Sites.h"
 #define DX11_HAS_SITE_AOB 1
@@ -58,7 +58,7 @@ alignas(64) static const int ORIG_LIMIT = 8192;
 alignas(64) static const int ORIG_LIMIT_SPI = 8192 * 2;
 
 // ---- 列表基址：运行期解析 ----
-// Loader 的 PdataMatch 只校正 .text 里的函数地址，.data 段的全局对象它查表返回 0，
+// Loader 的 SymbolMatch 只校正 .text 里的函数地址，.data 段的全局对象它查表返回 0，
 // 写死 RVA 在跨版本时必然失效。改成从引用列表的 lea 指令里解 disp32。
 inline uint64_t g_ibListVA = 0;
 inline uint64_t g_vbListVA = 0;
@@ -120,7 +120,7 @@ static bool ResolveListBases() {
 
 static bool InitSPIExtendedArrays() {
     // m_cItems 是 u16（最大 65535），句柄空间 0x0000..0xFFFF，必须按 65536 项分配。
-    // 【曾用 32768 导致崩溃】CreateShaderPackageInstance(0x946A37) 拿到的句柄 0xC000
+    // 【曾用 32768 导致崩溃】CreateShaderPackageInstance(0x9469C7) 拿到的句柄 0xC000
     // (49152) 越界：R8 = base + 0xC000*0x10 = 0x4D40000，超出 0x4C80000+0x80000 的
     // Resources 区，落到未提交页 -> 0xC0000005 写 0x4D40004。
     // 与 IB/VB 是同一类错误（那边已按 65536 修好，这边漏了）。
@@ -301,12 +301,20 @@ static bool EncodeAndApplySPIPatch(uint64_t addr, uint64_t target, bool isLea,
     return true;
 }
 
-// RVA 解析失败时的 AOB 兜底（同 DX12 分支）。
-static uint64_t SiteFallback(uintptr_t rva) {
+// RVA 解析失败时的 AOB 兜底（已废弃：函数定位由 loader 匹配完成）（同 DX12 分支）。
+//
+// 只按站点自己的函数体内 AOB 定位，再 +delta 落到站点（delta 是函数内偏移，整体平移下不变）。
+// 引用型锚定（targetAob）已删除 —— 那类「唯一调用指令」在容器里是 vices 已经记录的关系，
+// 属于匹配阶段的事，不该由插件再手写一份。
+// AOB 定位原语：不做缓存，直接扫当前映像。
+static uint64_t SiteFallbackScan(uintptr_t rva) {
 #if DX11_HAS_SITE_AOB
     for (const auto& site : kDx11SiteAobs) {
         if (site.rva != rva) continue;
-        void* hit = g_api->ResolveByPattern(g_exeImage, site.aob, kSectionText, 1);
+        void* hit = nullptr;
+        if (site.aob && *site.aob) {
+            hit = g_api->ResolveByPattern(g_exeImage, site.aob, kSectionText, 1);
+        }
         if (!hit) return 0;
         g_api->Log("UnlockModelLimit: RVA 0x%X 失效，AOB 定位到 0x%llX",
             (unsigned)rva, (unsigned long long)(uint64_t)hit);
@@ -316,10 +324,80 @@ static uint64_t SiteFallback(uintptr_t rva) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// 站点地址缓存 —— 【必须在任何补丁之前填满】
+//
+// 为什么：AOB 扫描是扫【当前内存里的 .text】。而 ApplySPIRedirectPatches 是
+// 按地址升序打补丁的，自己的补丁会把后面要匹配的字节改掉：
+//
+//   原始 .text   "48 8D 0D ?? ?? ?? ?? 48 8D 0C 81" -> 4 处
+//                  0x940482 AddRefIB / 0x9404d2 AddRefSPI
+//                  0x9405C2 (Texture) / 0x940572 AddRefVB
+//   patch 掉 IB 后 -> 3 处
+//   patch 掉 SPI 后 -> 2 处      ← AddRefVB 要的是 index=4，越界 -> 返回 0
+//
+// 结果就是 AddRefVB / LockDynamicVB 静默漏打，读侧仍然指向引擎原数组，
+// 运行时拿到 NULL -> d3d11 访问违例。
+//
+// 所以：先把 51 个站点全部解析到 g_siteAddr，之后再动任何一个字节。
+// ---------------------------------------------------------------------------
+static uint64_t g_siteAddr[kDx11SiteCount];
+static bool     g_siteReady = false;
+
+static const Dx11SiteAob* FindSite(uintptr_t rva) {
+#if DX11_HAS_SITE_AOB
+    for (const auto& s : kDx11SiteAobs) {
+        if (s.rva == rva) return &s;
+    }
+#endif
+    return nullptr;
+}
+
+// 把 51 个站点一次性解析好（主路径 ResolveByRva；失败才扫 AOB）。
+static void PreResolveSites() {
+#if DX11_HAS_SITE_AOB
+    size_t rvaOk = 0, aobOk = 0, miss = 0;
+    for (size_t i = 0; i < kDx11SiteCount; ++i) {
+        const uintptr_t rva = kDx11SiteAobs[i].rva;
+        uint64_t a = ResolveExe(rva);
+        if (a) { ++rvaOk; }
+        else {
+            a = SiteFallbackScan(rva);
+            if (a) ++aobOk; else ++miss;
+        }
+        g_siteAddr[i] = a;
+    }
+    g_siteReady = true;
+    g_api->Log("[SiteTable] pre-resolved %zu sites: rva=%zu aob=%zu miss=%zu",
+        kDx11SiteCount, rvaOk, aobOk, miss);
+    if (miss != 0) {
+        for (size_t i = 0; i < kDx11SiteCount; ++i) {
+            if (!g_siteAddr[i]) {
+                g_api->Log("[SiteTable]   MISSING 0x%X (%s)",
+                    (unsigned)kDx11SiteAobs[i].rva, kDx11SiteAobs[i].name);
+            }
+        }
+    }
+#endif
+}
+
+// 查缓存；缓存没建（理论不会发生）就退回现扫。
+static uint64_t SiteFallback(uintptr_t rva) {
+#if DX11_HAS_SITE_AOB
+    if (g_siteReady) {
+        const Dx11SiteAob* s = FindSite(rva);
+        if (!s) return 0;
+        const size_t idx = static_cast<size_t>(s - kDx11SiteAobs);
+        return g_siteAddr[idx];
+    }
+#endif
+    return SiteFallbackScan(rva);
+}
+
 // SPI 补丁点包装：先用 ResolveExe 解析 RVA；解析失败 Log 并跳过该点。
 static void ApplySPIPatchSite(uint64_t rva, uint64_t target, bool isLea,
     asmjit::x86::Gp dstReg, asmjit::x86::Gp idxReg) {
-    uint64_t addr = ResolveExe(rva, 16);
+    uint64_t addr = ResolveExe(rva);
     if (!addr) addr = SiteFallback(rva);
     if (!addr) {
         g_api->Log("UnlockModelLimit: RVA 0x%X unavailable", (unsigned int)rva);
@@ -343,20 +421,20 @@ static void ApplySPIRedirectPatches() {
     using namespace asmjit;
 
     // A 类 mov-imm -> g_SPIList_Resources（或 +4 为 m_iPackageID / RefCount 变体）
-    if (mask & 0x001) ApplySPIPatchSite(0x946A37, res, true, x86::rax, x86::rax);      // CreateShaderPackageInstance
-    if (mask & 0x002) ApplySPIPatchSite(0x957990, res, true, x86::rax, x86::rax);      // RenderSurface
-    if (mask & 0x004) ApplySPIPatchSite(0x956B15, res, true, x86::rax, x86::rax);      // ReleaseShaderPackageInstance
-    if (mask & 0x008) ApplySPIPatchSite(0x95D775, res, true, x86::rcx, x86::rcx);      // Shutdown memset pDst
-    if (mask & 0x010) ApplySPIPatchSite(0x94D013, res + 4, true, x86::rcx, x86::rcx);  // GetEnumFromShaderPackageInstance
-    if (mask & 0x020) ApplySPIPatchSite(0x95D783, ref, true, x86::rcx, x86::rcx);      // Shutdown memset pDst
-    if (mask & 0x040) ApplySPIPatchSite(0x95CEB5, ref, true, x86::r13, x86::r13);      // Shutdown refcount clear loop (r13)
-    if (mask & 0x080) ApplySPIPatchSite(0x940542, ref - 0x80, true, x86::rcx, x86::rcx); // AddRefShaderPackageInstance fake base
+    if (mask & 0x001) ApplySPIPatchSite(0x9469C7, res, true, x86::rax, x86::rax);      // CreateShaderPackageInstance
+    if (mask & 0x002) ApplySPIPatchSite(0x957920, res, true, x86::rax, x86::rax);      // RenderSurface
+    if (mask & 0x004) ApplySPIPatchSite(0x956AA5, res, true, x86::rax, x86::rax);      // ReleaseShaderPackageInstance
+    if (mask & 0x008) ApplySPIPatchSite(0x95D705, res, true, x86::rcx, x86::rcx);      // Shutdown memset pDst
+    if (mask & 0x010) ApplySPIPatchSite(0x94CFA3, res + 4, true, x86::rcx, x86::rcx);  // GetEnumFromShaderPackageInstance
+    if (mask & 0x020) ApplySPIPatchSite(0x95D713, ref, true, x86::rcx, x86::rcx);      // Shutdown memset pDst
+    if (mask & 0x040) ApplySPIPatchSite(0x95CE45, ref, true, x86::r13, x86::r13);      // Shutdown refcount clear loop (r13)
+    if (mask & 0x080) ApplySPIPatchSite(0x9404d2, ref - 0x80, true, x86::rcx, x86::rcx); // AddRefShaderPackageInstance fake base
 
     // B 类 mov -> g_SPIList_Resources.m_iPackageID（绝对 [idx*8+disp32]）
-    if (mask & 0x100) ApplySPIPatchSite(0x94ABAC, res + 4, false, x86::eax, x86::rax);  // ExecuteCommandSubset
-    if (mask & 0x200) ApplySPIPatchSite(0x9504FB, res + 4, false, x86::eax, x86::rax);  // sub_140950400
-    if (mask & 0x400) ApplySPIPatchSite(0x9506F9, res + 4, false, x86::eax, x86::rcx);  // sub_140950640 loop1
-    if (mask & 0x800) ApplySPIPatchSite(0x950757, res + 4, false, x86::eax, x86::rax);  // sub_140950640 loop2
+    if (mask & 0x100) ApplySPIPatchSite(0x94AB3C, res + 4, false, x86::eax, x86::rax);  // ExecuteCommandSubset
+    if (mask & 0x200) ApplySPIPatchSite(0x95048B, res + 4, false, x86::eax, x86::rax);  // sub_140950430
+    if (mask & 0x400) ApplySPIPatchSite(0x950689, res + 4, false, x86::eax, x86::rcx);  // sub_140950670 loop1
+    if (mask & 0x800) ApplySPIPatchSite(0x9506e7, res + 4, false, x86::eax, x86::rax);  // sub_140950670 loop2
 }
 
 // ---------------------------------------------------------------------------
@@ -456,7 +534,7 @@ static void EncodeAndApplyIBVBPatch(uint64_t addr, uint64_t target, int kind,
 // IBVB 补丁点包装：先用 ResolveExe 解析 RVA；解析失败 Log 并跳过该点。
 static void ApplyIBVBPatchSite(uint64_t rva, uint64_t target, int kind,
     asmjit::x86::Gp reg, asmjit::x86::Gp idx, int shift, bool is64) {
-    uint64_t addr = ResolveExe(rva, 16);
+    uint64_t addr = ResolveExe(rva);
     if (!addr) addr = SiteFallback(rva);
     if (!addr) {
         g_api->Log("UnlockModelLimit: RVA 0x%X unavailable", (unsigned int)rva);
@@ -485,36 +563,36 @@ static void ApplyIBVBBasePatches() {
     const uint64_t vbRef = (uint64_t)g_pVB_RefCount;
 
     // AddRefIB/AddRefVB：lea rcx, m_IBList -> mov rcx, RefCount - 0x80
-    ApplySPIPatchSite(0x9404F2, ibRef - 0x80, true, x86::rcx, x86::rax);
-    ApplySPIPatchSite(0x9405E2, vbRef - 0x80, true, x86::rcx, x86::rax);
+    ApplySPIPatchSite(0x940482, ibRef - 0x80, true, x86::rcx, x86::rax);
+    ApplySPIPatchSite(0x940572, vbRef - 0x80, true, x86::rcx, x86::rax);
 
     // --- A 类：lea [rip+disp] -> mov r64, imm32 -------------------------
-    ApplyIBVBPatchSite(0x94529B, ibRes, 0, x86::rdx, x86::rdx, 3, true);   // CreateIBAtHandle Resources base
-    ApplyIBVBPatchSite(0x94508D, ibExt, 0, x86::rax, x86::rax, 4, true);   // CreateIBAtHandle ExtraData base
-    ApplyIBVBPatchSite(0x947414, vbExt, 0, x86::rax, x86::rax, 4, true);   // CreateTBufferFromVB ExtraData base
-    ApplyIBVBPatchSite(0x94749F, vbRes, 0, x86::r13, x86::r13, 3, true);   // CreateTBufferFromVB Resources base
-    ApplyIBVBPatchSite(0x948D60, vbExt, 0, x86::rax, x86::rax, 4, true);   // CreateVBAtHandle ExtraData base
-    ApplyIBVBPatchSite(0x95F866, ibExt, 0, x86::rcx, x86::rcx, 4, true);   // UnlockIB ExtraData base
-    ApplyIBVBPatchSite(0x95FB86, vbExt, 0, x86::rcx, x86::rcx, 4, true);   // UnlockVB ExtraData base
-    ApplyIBVBPatchSite(0x951945, ibRes, 0, x86::rcx, x86::rcx, 3, true);   // LockDynamicIB base
-    ApplyIBVBPatchSite(0x951B85, vbRes, 0, x86::rcx, x86::rcx, 3, true);   // LockDynamicVB base
-    ApplyIBVBPatchSite(0x95CD05, vbRef, 0, x86::r13, x86::r13, 2, true);   // Shutdown VB RefCount base
-    ApplyIBVBPatchSite(0x95CD96, ibRef, 0, x86::r13, x86::r13, 2, true);   // Shutdown IB RefCount base
+    ApplyIBVBPatchSite(0x94522B, ibRes, 0, x86::rdx, x86::rdx, 3, true);   // CreateIBAtHandle Resources base
+    ApplyIBVBPatchSite(0x94501D, ibExt, 0, x86::rax, x86::rax, 4, true);   // CreateIBAtHandle ExtraData base
+    ApplyIBVBPatchSite(0x9473a4, vbExt, 0, x86::rax, x86::rax, 4, true);   // CreateTBufferFromVB ExtraData base
+    ApplyIBVBPatchSite(0x94742F, vbRes, 0, x86::r13, x86::r13, 3, true);   // CreateTBufferFromVB Resources base
+    ApplyIBVBPatchSite(0x948CF0, vbExt, 0, x86::rax, x86::rax, 4, true);   // CreateVBAtHandle ExtraData base
+    ApplyIBVBPatchSite(0x95F7F6, ibExt, 0, x86::rcx, x86::rcx, 4, true);   // UnlockIB ExtraData base
+    ApplyIBVBPatchSite(0x95FB16, vbExt, 0, x86::rcx, x86::rcx, 4, true);   // UnlockVB ExtraData base
+    ApplyIBVBPatchSite(0x9518d5, ibRes, 0, x86::rcx, x86::rcx, 3, true);   // LockDynamicIB base
+    ApplyIBVBPatchSite(0x951B15, vbRes, 0, x86::rcx, x86::rcx, 3, true);   // LockDynamicVB base
+    ApplyIBVBPatchSite(0x95CC95, vbRef, 0, x86::r13, x86::r13, 2, true);   // Shutdown VB RefCount base
+    ApplyIBVBPatchSite(0x95CD26, ibRef, 0, x86::r13, x86::r13, 2, true);   // Shutdown IB RefCount base
 
     // --- CreateVBAtHandle：绝对 lea + ImageBase add ----------------------
-    ApplyIBVBPatchSite(0x948F3E, vbRes, 3, x86::r9, x86::r11, 3, true);    // lea r9, [r11*8+disp] -> disp=vbRes
+    ApplyIBVBPatchSite(0x948ECE, vbRes, 3, x86::r9, x86::r11, 3, true);    // lea r9, [r11*8+disp] -> disp=vbRes
     // add r9, rsi（rsi=0x140000000）会破坏绝对地址：NOP 掉
-    uint64_t nopAddr = ResolveExe(0x948F4A, 4);
-    if (!nopAddr) nopAddr = SiteFallback(0x948F4A);
+    uint64_t nopAddr = ResolveExe(0x948EDA);
+    if (!nopAddr) nopAddr = SiteFallback(0x948EDA);
     if (!nopAddr) {
-        g_api->Log("UnlockModelLimit: RVA 0x%X unavailable", 0x948F4A);
+        g_api->Log("UnlockModelLimit: RVA 0x%X unavailable", 0x948EDA);
     } else {
         const std::vector<uint8_t> nop3 = { 0x90, 0x90, 0x90 };
         if (!PatchBytes(nopAddr, nop3)) {
-            g_api->Log("[IBVBPatch] nop add r9,rsi failed @ 0x948F4A");
+            g_api->Log("[IBVBPatch] nop add r9,rsi failed @ 0x948EDA");
         }
     }
-    g_api->Log("[IBVBPatch] nop add r9,rsi @ 0x948F4A");
+    g_api->Log("[IBVBPatch] nop add r9,rsi @ 0x948EDA");
 }
 
 static void ApplyIBVBIndexedPatches() {
@@ -525,25 +603,25 @@ static void ApplyIBVBIndexedPatches() {
     const uint64_t vbExt = (uint64_t)g_pVB_ExtraData;
 
     // --- B 读：mov r, [idx*2^shift + disp32] -----------------------------
-    ApplyIBVBPatchSite(0x95C177, ibRes, 1, x86::rdx, x86::rdx, 3, true);   // SetVbIb IB Resources
-    ApplyIBVBPatchSite(0x95C1B9, vbRes, 1, x86::rax, x86::rcx, 3, true);   // SetVbIb VB Resources
-    ApplyIBVBPatchSite(0x95F88D, ibRes, 1, x86::rdx, x86::rax, 3, true);   // UnlockIB Resources
-    ApplyIBVBPatchSite(0x95F973, ibRes, 1, x86::rdx, x86::rax, 3, true);   // UnlockIB Resources (dynamic)
-    ApplyIBVBPatchSite(0x95FBAD, vbRes, 1, x86::rdx, x86::rax, 3, true);   // UnlockVB Resources
-    ApplyIBVBPatchSite(0x95FC93, vbRes, 1, x86::rdx, x86::rax, 3, true);   // UnlockVB Resources (dynamic)
-    ApplyIBVBPatchSite(0x9517CB, ibExt, 1, x86::r9d, x86::rax, 3, false);  // UpdateIBSubresource ExtraData (rax=idx*6)
-    ApplyIBVBPatchSite(0x9517D5, ibRes, 1, x86::r10, x86::r8, 3, true);    // UpdateIBSubresource Resources
-    ApplyIBVBPatchSite(0x95185B, vbExt, 1, x86::r9d, x86::rax, 3, false);  // UpdateVBSubresource ExtraData
-    ApplyIBVBPatchSite(0x951865, vbRes, 1, x86::r10, x86::r8, 3, true);    // UpdateVBSubresource Resources
-    ApplyIBVBPatchSite(0x954931, vbRes, 1, x86::rcx, x86::rcx, 3, true);   // Reap VB Resources
-    ApplyIBVBPatchSite(0x954A31, ibRes, 1, x86::rcx, x86::rcx, 3, true);   // Reap IB Resources
-    ApplyIBVBPatchSite(0x957F8A, vbExt + 0x28, 1, x86::edx, x86::rcx, 3, false); // RenderSurface ExtraData.iInputFormat (rcx=idx*6)
-    ApplyIBVBPatchSite(0x95C183, ibExt + 0x2C, 1, x86::r8d, x86::rax, 0, false); // SetVbIb IB ExtraData.Format (rax=idx*48)
-    ApplyIBVBPatchSite(0x95C1E8, vbExt + 0x28, 1, x86::eax, x86::rax, 3, false); // SetVbIb VB ExtraData.iInputFormat (rax=idx*6)
+    ApplyIBVBPatchSite(0x95C107, ibRes, 1, x86::rdx, x86::rdx, 3, true);   // SetVbIb IB Resources
+    ApplyIBVBPatchSite(0x95C149, vbRes, 1, x86::rax, x86::rcx, 3, true);   // SetVbIb VB Resources
+    ApplyIBVBPatchSite(0x95F81D, ibRes, 1, x86::rdx, x86::rax, 3, true);   // UnlockIB Resources
+    ApplyIBVBPatchSite(0x95F903, ibRes, 1, x86::rdx, x86::rax, 3, true);   // UnlockIB Resources (dynamic)
+    ApplyIBVBPatchSite(0x95FB3D, vbRes, 1, x86::rdx, x86::rax, 3, true);   // UnlockVB Resources
+    ApplyIBVBPatchSite(0x95FC23, vbRes, 1, x86::rdx, x86::rax, 3, true);   // UnlockVB Resources (dynamic)
+    ApplyIBVBPatchSite(0x95175B, ibExt, 1, x86::r9d, x86::rax, 3, false);  // UpdateIBSubresource ExtraData (rax=idx*6)
+    ApplyIBVBPatchSite(0x951765, ibRes, 1, x86::r10, x86::r8, 3, true);    // UpdateIBSubresource Resources
+    ApplyIBVBPatchSite(0x9517EB, vbExt, 1, x86::r9d, x86::rax, 3, false);  // UpdateVBSubresource ExtraData
+    ApplyIBVBPatchSite(0x9517f5, vbRes, 1, x86::r10, x86::r8, 3, true);    // UpdateVBSubresource Resources
+    ApplyIBVBPatchSite(0x9548c1, vbRes, 1, x86::rcx, x86::rcx, 3, true);   // Reap VB Resources
+    ApplyIBVBPatchSite(0x9549C1, ibRes, 1, x86::rcx, x86::rcx, 3, true);   // Reap IB Resources
+    ApplyIBVBPatchSite(0x957F1A, vbExt + 0x28, 1, x86::edx, x86::rcx, 3, false); // RenderSurface ExtraData.iInputFormat (rcx=idx*6)
+    ApplyIBVBPatchSite(0x95C113, ibExt + 0x2C, 1, x86::r8d, x86::rax, 0, false); // SetVbIb IB ExtraData.Format (rax=idx*48)
+    ApplyIBVBPatchSite(0x95C178, vbExt + 0x28, 1, x86::eax, x86::rax, 3, false); // SetVbIb VB ExtraData.iInputFormat (rax=idx*6)
 
     // --- B 写：mov [idx*2^shift + disp32], r ----------------------------
-    ApplyIBVBPatchSite(0x95494F, vbRes, 2, x86::r15, x86::rcx, 3, true);   // Reap VB Resources = null
-    ApplyIBVBPatchSite(0x954A4F, ibRes, 2, x86::r15, x86::rcx, 3, true);   // Reap IB Resources = null
+    ApplyIBVBPatchSite(0x9548DF, vbRes, 2, x86::r15, x86::rcx, 3, true);   // Reap VB Resources = null
+    ApplyIBVBPatchSite(0x9549DF, ibRes, 2, x86::r15, x86::rcx, 3, true);   // Reap IB Resources = null
 }
 
 
@@ -555,13 +633,13 @@ static void ApplyIBVBIndexedPatches() {
 // 保持 (uint64_t) 直接强转。
 // ---------------------------------------------------------------------------
 
-// SPI AddResource @ RVA 0x940F31（indexReg=rcx, tempReg=r9）
+// SPI AddResource @ RVA 0x940EC1（indexReg=rcx, tempReg=r9）
 static bool InstallHook_AddResourceSPI() {
-    // 站点解析：RVA + AOB 兜底 + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
-    // 注意 index=2：SPI 与 IB/VB 两处 AddResource 的指令序列逐字节相同，
-    // 按地址升序 IB/VB(0x9408A1) 在前，SPI(0x940F31) 在后。
-    static constexpr HookInfo kSite = HookRva(
-        0x940F31, "FF 84 8B 80 00 00 00 89 73 40 49 8B 5B 10 49 8B 73 18 49 8B E3 5F", 2);
+    // 站点解析：RVA + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
+    // 这段 AddResource 尾段在全 exe 里有多处逐字节相同（只有 lea 的 disp32 不同）。
+    // AOB 已越过函数末尾（ret + CC 填充）扩到下一函数序言——SPI 与 IB/VB 的邻居不同，
+    // 据此达到唯一命中，不再用 index（AGENTS.md §3：多命中禁 index）。
+    static constexpr HookInfo kSite = HookRva(0x940EC1);
     static const uint8_t kExpect[] = { 0xFF, 0x84, 0x8B, 0x80, 0x00, 0x00, 0x00 };
     const uint64_t hookAddr = ResolveSite(kSite, kExpect, sizeof(kExpect), "AddResourceSPI");
     if (!hookAddr) {
@@ -585,15 +663,15 @@ static bool InstallHook_AddResourceSPI() {
     ASMJIT_EMIT(a.cmove(tempReg, x86::r10));                      // ZF=1 -> tempReg = 原始 refcount
     ASMJIT_EMIT(a.inc(x86::dword_ptr(tempReg, x86::rcx, 2)));
     ASMJIT_EMIT(a.pop(x86::r10));
-    // 原指令 0x940F38 / 0x940F3B 在这里手工重放，然后跳 0x940F3F。
-    // 第二条 mov rbx,[r11+0x10] 读 r11（原函数在 0x940F23 用 lea r11,[rsp+0x80]
+    // 原指令 0x940F68 / 0x940F6B 在这里手工重放，然后跳 0x940F6F。
+    // 第二条 mov rbx,[r11+0x10] 读 r11（原函数在 0x940F53 用 lea r11,[rsp+0x80]
     // 设好的帧指针）：hub stub 的快路径只碰 r10、慢路径在 ret 前复原 r11，
     // 所以 detour 入口处 r11 与调用方逐位相同，这里的重放成立。
     ASMJIT_EMIT(a.mov(x86::ptr(x86::rbx, 0x40), x86::esi));
     ASMJIT_EMIT(a.mov(x86::rbx, x86::ptr(x86::r11, 0x10)));
 
     // 注意：这里只 pop 了 r10，r9 仍留在栈上——这是参考实现（DllProxy）的既有行为：
-    // 跳回点 0x940F3F 是函数尾声的收尾序列，会用 add rsp 自行收栈，不会读到我们压的 r9。
+    // 跳回点 0x940F6F 是函数尾声的收尾序列，会用 add rsp 自行收栈，不会读到我们压的 r9。
     // 不要"顺手补一个 pop"，那会破坏与跳回点的栈约定。
     ASMJIT_EMIT(a.mov(tempReg, (uint64_t)jumpBack));
     ASMJIT_EMIT(a.xchg(tempReg, x86::ptr(x86::rsp)));
@@ -602,12 +680,12 @@ static bool InstallHook_AddResourceSPI() {
     return FinalizeAndInstall(hookAddr, &g_origAddResourceSPI, "AddResourceSPI", code, 0);
 }
 
-// SPI ReleaseResource @ RVA 0x956A51（indexReg=r8, tempReg=r9）
+// SPI ReleaseResource @ RVA 0x9569E1（indexReg=r8, tempReg=r9）
 static bool InstallHook_ReleaseSPI() {
-    // 站点解析：RVA + AOB 兜底 + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
-    // index=2：IB/VB Release(0x956641) 与 SPI Release(0x956A51) 的 add+mov 序列相同。
-    static constexpr HookInfo kSite = HookRva(
-        0x956A51, "42 83 84 83 80 00 00 00 FF 42 8B B4 83 80 00 00 00 75 5F", 2);
+    // 站点解析：RVA + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
+    // add+mov 序列在全 exe 里有多处相同；AOB 已扩到唯一（含后续字节区分 SPI 与 IB/VB），
+    // 不再用 index（AGENTS.md §3）。
+    static constexpr HookInfo kSite = HookRva(0x9569E1);
     static const uint8_t kExpect[] = { 0x42, 0x83, 0x84, 0x83, 0x80, 0x00, 0x00, 0x00, 0xFF };
     const uint64_t hookAddr = ResolveSite(kSite, kExpect, sizeof(kExpect), "ReleaseSPI");
     if (!hookAddr) {
@@ -639,12 +717,12 @@ static bool InstallHook_ReleaseSPI() {
     return FinalizeAndInstall(hookAddr, &g_origReleaseSPI, "ReleaseSPI", code, 1);
 }
 
-// IB/VB AddResource @ RVA 0x9408A1（indexReg=rcx, tempReg=r9；需要 firstSize）
+// IB/VB AddResource @ RVA 0x940831（indexReg=rcx, tempReg=r9；需要 firstSize）
 static bool InstallHook_AddResource() {
-    // 站点解析：RVA + AOB 兜底 + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
-    // index=1：与 SPI AddResource 的指令序列逐字节相同，取地址较小的 IB/VB 那处。
-    static constexpr HookInfo kSite = HookRva(
-        0x9408A1, "FF 84 8B 80 00 00 00 89 73 40 49 8B 5B 10 49 8B 73 18 49 8B E3 5F", 1);
+    // 站点解析：RVA + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
+    // 与 SPI AddResource 的指令序列逐字节相同；AOB 越过函数末尾扩到下一函数序言达到唯一
+    // （IB/VB 的邻居与 SPI 不同），不再用 index（AGENTS.md §3）。
+    static constexpr HookInfo kSite = HookRva(0x940831);
     static const uint8_t kExpect[] = { 0xFF, 0x84, 0x8B, 0x80, 0x00, 0x00, 0x00 };
     const uint64_t hookAddr = ResolveSite(kSite, kExpect, sizeof(kExpect), "AddResource");
     if (!hookAddr) {
@@ -708,16 +786,15 @@ static bool InstallHook_AddResource() {
     return FinalizeAndInstall(hookAddr, &g_origAddResource, "AddResource", code, 2);
 }
 
-// IB/VB Release @ RVA 0x95664A（indexReg=r8, tempReg=r9；需要 firstSize）
+// IB/VB Release @ RVA 0x9565DA（indexReg=r8, tempReg=r9；需要 firstSize）
 static bool InstallHook_Release() {
-    // 站点解析：RVA + AOB 兜底 + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
+    // 站点解析：RVA + AOB 兜底（已废弃：函数定位由 loader 匹配完成） + 字节校验（docs/PLUGIN_GUIDE.md §5.2）。
     // AOB 命中 add 指令起点，hook 点在其后 9 字节的 mov（见下方注释）。
-    // RVA 必须指向【add 指令起点 0x956641】，与 kExpect 的字节对齐：
-    //   0x956641  add dword [rbx+r8*4+0x80], -1   ← 42 83 84 83 80 00 00 00 FF
-    //   0x95664A  mov esi, [rbx+r8*4+0x80]        ← 真正的 hook 点（+9）
-    // 原先写 0x95664A，字节校验必然失败、每次都退化到 AOB 扫描。
-    static constexpr HookInfo kSite = HookRva(
-        0x956641, "42 83 84 83 80 00 00 00 FF 42 8B B4 83 80 00 00 00 75 5F", 1);
+    // RVA 必须指向【add 指令起点 0x9565d1】，与 kExpect 的字节对齐：
+    //   0x9565d1  add dword [rbx+r8*4+0x80], -1   ← 42 83 84 83 80 00 00 00 FF
+    //   0x9565DA  mov esi, [rbx+r8*4+0x80]        ← 真正的 hook 点（+9）
+    // 原先写 0x9565DA，字节校验必然失败、每次都退化到 AOB 扫描。
+    static constexpr HookInfo kSite = HookRva(0x9565d1);
     static const uint8_t kExpect[] = { 0x42, 0x83, 0x84, 0x83, 0x80, 0x00, 0x00, 0x00, 0xFF };
     const uint64_t addAddr = ResolveSite(kSite, kExpect, sizeof(kExpect), "Release");
     const uint64_t hookAddr = addAddr ? addAddr + 9 : 0;
@@ -745,10 +822,10 @@ static bool InstallHook_Release() {
     ASMJIT_EMIT(a.push(tempReg));
     ASMJIT_EMIT(a.push(listReg));
 
-    // hook 点 0x95664A 是 mov esi,[rbx+r8*4+0x80]（读）；真正的 -1 在它【之前】
-    // 的 0x956641 已经执行过了（写【原始】数组；rbx 动态寻址无法静态重定向）。
+    // hook 点 0x9565DA 是 mov esi,[rbx+r8*4+0x80]（读）；真正的 -1 在它【之前】
+    // 的 0x9565d1 已经执行过了（写【原始】数组；rbx 动态寻址无法静态重定向）。
     //
-    // 【已移除 index 分流】所有句柄一律：先 +1 抵掉 0x956641 对原始数组的 -1，
+    // 【已移除 index 分流】所有句柄一律：先 +1 抵掉 0x9565d1 对原始数组的 -1，
     // 再把真正的 -1 落到扩展数组，esi 取扩展数组值。
     ASMJIT_EMIT(a.add(x86::dword_ptr(x86::rbx, indexReg, 2, 0x80), 1));
 
@@ -766,7 +843,7 @@ static bool InstallHook_Release() {
     ASMJIT_EMIT(a.mov(x86::esi, x86::ptr(tempReg, indexReg, 2)));
     ASMJIT_EMIT(a.mov(tempReg, (uint64_t)&g_origRelease));
     ASMJIT_EMIT(a.mov(tempReg, x86::ptr(tempReg)));
-    // ADD 破坏 ZF：回到 0x956652 的 jnz 恒跳，不进 DeletionPipe（宁泄漏不误删）。
+    // ADD 破坏 ZF：回到 0x956682 的 jnz 恒跳，不进 DeletionPipe（宁泄漏不误删）。
     ASMJIT_EMIT(a.add(tempReg, firstSize));
     // 顺序不可交换：必须先 pop 恢复 listReg，再 xchg 把跳回地址放到栈顶。
     ASMJIT_EMIT(a.pop(listReg));
@@ -794,7 +871,7 @@ static bool InstallHook_Release() {
 // （固定全开）。
 // ---------------------------------------------------------------------------
 static void PatchLimitByte(uintptr_t rva, uint8_t byte) {
-    uint64_t addr = ResolveExe(rva, 4);
+    uint64_t addr = ResolveExe(rva);
     if (!addr) addr = SiteFallback(rva);
     if (!addr) {
         g_api->Log("UnlockModelLimit: RVA 0x%X unavailable", (unsigned int)rva);
@@ -806,19 +883,19 @@ static void PatchLimitByte(uintptr_t rva, uint8_t byte) {
 
 static void ApplyLimitBytePatches() {
     // IB/VB AddResource 硬上限：cmp eax, 2000h (8192) -> 8000h (32768)
-    PatchLimitByte(0x9407CF, 0x40);   // cmp eax, 2000h @ 9407CD (imm byte2)
-    PatchLimitByte(0x9407FE, 0x40);   // mov edx, 2000h @ 9407FC (imm byte2)
-    PatchLimitByte(0x940864, 0x40);   // mov r8d, 2000h @ 940861（41 B8 00 20 00 00：带 REX.B 前缀，
-                                      //   立即数第 2 字节在 0x940864；原 0x940863 会写成 imm=0x2040）
-    PatchLimitByte(0x9417EB, 0x04);   // AllocateStreamInstanceVB 的 D3D11_BUFFER_DESC.ByteWidth = 0x20000
+    PatchLimitByte(0x94075F, 0x40);   // cmp eax, 2000h @ 9407CD (imm byte2)
+    PatchLimitByte(0x94078E, 0x40);   // mov edx, 2000h @ 9407FC (imm byte2)
+    PatchLimitByte(0x9407f4, 0x40);   // mov r8d, 2000h @ 940861（41 B8 00 20 00 00：带 REX.B 前缀，
+                                      //   立即数第 2 字节在 0x9407f4；原 0x940893 会写成 imm=0x2040）
+    PatchLimitByte(0x94177B, 0x04);   // AllocateStreamInstanceVB 的 D3D11_BUFFER_DESC.ByteWidth = 0x20000
                                       //   （8192 实例 x 16 字节）。模型上限翻倍（8192->16384）后该缓冲
                                       //   必须翻倍：0x20000 -> 0x40000（立即数第 3 字节 02 -> 04）。
 
     // SPI AddResource 硬上限：cmp eax, 4000h (16384) -> 8000h (32768)
-    PatchLimitByte(0x940E5F, 0x80);   // cmp eax, 4000h @ 940E5D (imm byte2)
-    PatchLimitByte(0x940E8E, 0x80);   // mov edx, 4000h @ 940E8C (imm byte2)
-    PatchLimitByte(0x940EF4, 0x80);   // mov r8d, 4000h @ 940EF1（41 B8 00 40 00 00：带 REX.B 前缀，
-                                      //   立即数第 2 字节在 0x940EF4；原 0x940EF3 会写成 imm=0x4080）
+    PatchLimitByte(0x940DEF, 0x80);   // cmp eax, 4000h @ 940E5D (imm byte2)
+    PatchLimitByte(0x940E1E, 0x80);   // mov edx, 4000h @ 940E8C (imm byte2)
+    PatchLimitByte(0x940E84, 0x80);   // mov r8d, 4000h @ 940EF1（41 B8 00 40 00 00：带 REX.B 前缀，
+                                      //   立即数第 2 字节在 0x940E84；原 0x940F23 会写成 imm=0x4080）
 }
 
 // DX12 分支的入口（实现在 UnlockModelLimit_Dx12.cpp）
@@ -831,7 +908,7 @@ void UnlockModelLimit_Dx12_Init();
 // （实测 Startup.log 的 InitialInit 早于插件 install 约 1-2 秒）。若 exe 在
 // 补丁挂上之前创建了 IB/VB/SPI 资源，它们会写进【原始】数组；补丁后所有
 // 读取都改走【扩展】数组 -> 早期资源"消失"（读到全零）-> 空描述符 ->
-// Layout_UploadBuffers 0x951120 解引用 NULL 崩溃。
+// Layout_UploadBuffers 0x951150 解引用 NULL 崩溃。
 // 此处在打任何补丁【之前】执行：
 //   1) 取证：读各列表 m_cItems + 扫描 8 个原始数组的非零计数（写入日志）
 //   2) 修复：若检测到数据，把原始数组内容 memcpy 进扩展数组前段（迁移），
@@ -839,7 +916,10 @@ void UnlockModelLimit_Dx12_Init();
 // ---------------------------------------------------------------------------
 static void DiagnoseAndMigrateOriginalArrays() {
     // ---- 1) 取证：列表 m_cItems（u16 @ 列表对象 +0）----
-    struct ListDef { uintptr_t rva; const char* name; };
+    // 注意：g_*ListVA 是 ResolveDataByAob 得到的**绝对地址**，不是 RVA。
+    // 曾经把它们当 RVA 传给 ResolveExe -> ResolveByRva 越界，日志刷
+    // "ResolveByRva: rejected image=1 rva=0x142B0B740"，取证明明成功却全判 0。
+    struct ListDef { uintptr_t va; const char* name; };
     const ListDef lists[] = {
         {g_ibListVA, "m_IBList"},
         {g_vbListVA, "m_VBList"},
@@ -847,14 +927,14 @@ static void DiagnoseAndMigrateOriginalArrays() {
         {g_computeSpiListVA, "m_ComputeSPIList"},
     };
     for (const ListDef& d : lists) {
-        const uint64_t a = ResolveExe(d.rva, 8);
+        const uint64_t a = d.va;      // 已经是绝对地址，不再过 ResolveExe
         unsigned cItems = 0;
         if (a) cItems = *(const unsigned short*)a;
         g_api->Log("[MIGRATE] %s.m_cItems = %u (pre-patch)", d.name, cItems);
     }
 
     // ---- 2) 取证：原始数组非零 qword 计数 ----
-    struct ArrDef { uintptr_t rva; size_t bytes; const char* name; };
+    struct ArrDef { uintptr_t va; size_t bytes; const char* name; };
     const ArrDef defs[] = {
         {(g_ibListVA + 0x80), 8192 * 4,    "IB.refcount"},
         {(g_ibListVA + 0x8540), 8192 * 8,    "IB.resources"},
@@ -867,7 +947,7 @@ static void DiagnoseAndMigrateOriginalArrays() {
     };
     bool anyNonZero = false;
     for (const ArrDef& d : defs) {
-        const uint64_t a = ResolveExe(d.rva, 8);
+        const uint64_t a = d.va;      // 同上：已是绝对地址
         if (!a) continue;
         const uint64_t* p = (const uint64_t*)a;
         const size_t n = d.bytes / 8;
@@ -891,7 +971,7 @@ static void DiagnoseAndMigrateOriginalArrays() {
 
     // ---- 3) 迁移：原始数组 -> 扩展数组（仅已有数据，全零槽位拷贝无害）----
     g_api->Log("[MIGRATE] pre-patch data detected - migrating original -> extended arrays");
-    struct CopyDef { void* dst; uintptr_t srcRva; size_t bytes; const char* name; };
+    struct CopyDef { void* dst; uintptr_t srcVA; size_t bytes; const char* name; };
     const CopyDef copies[] = {
         {g_pIB_RefCount,        (g_ibListVA + 0x80), 8192 * 4,    "IB.refcount"},
         {g_pIB_Resources,       (g_ibListVA + 0x8540), 8192 * 8,    "IB.resources"},
@@ -903,7 +983,7 @@ static void DiagnoseAndMigrateOriginalArrays() {
         {g_pSPIList_Resources,  (g_spiListVA + 0x104C0), 16384 * 16,  "SPI.resources"},
     };
     for (const CopyDef& c : copies) {
-        const uint64_t src = ResolveExe(c.srcRva, 8);
+        const uint64_t src = c.srcVA;   // 同上：已是绝对地址
         if (!c.dst || !src) continue;
         memcpy(c.dst, (const void*)src, c.bytes);
         g_api->Log("[MIGRATE] copied %zu bytes %s -> %p", c.bytes, c.name, c.dst);
@@ -921,8 +1001,8 @@ static void DiagnoseAndMigrateOriginalArrays() {
 //
 // 为什么必须检测：那个 mod 用假的 DatabaseDLL_FinalRelease.dll 顶替原版，加载时机
 // 远早于本插件（DatabaseDLL 在 exe 静态导入表里，version.dll 在它之后）。它把同一批
-// 站点（0x946A37 / 0x957990 / 0x956B15 / 0x95D775 / 0x94D013 / 0x95CEB5 / 0x94ABAC /
-// 0x9504FB / 0x9506F9 / 0x950757 / 0x940542）改成指向它自己的 65535 容量数组。
+// 站点（0x9469C7 / 0x957920 / 0x956AA5 / 0x95D705 / 0x94CFA3 / 0x95CE45 / 0x94AB3C /
+// 0x95048B / 0x950689 / 0x9506e7 / 0x9404d2）改成指向它自己的 65535 容量数组。
 // 我们再改这些点只会互相覆盖：它的数组仍然存在但没人指向，而它的 4 张校验表
 // 是在我们之前跑的、不会重跑 —— 结果既不报错也不生效，比单开任何一个都糟。
 //
@@ -1010,6 +1090,15 @@ void UnlockModelLimit_Init(HookAPI* api) {
 
     // 必须在【任何】补丁/hook 挂上之前执行：取证 + 迁移 pre-patch 数据
     DiagnoseAndMigrateOriginalArrays();
+
+    // -------------------------------------------------------------------
+    // 【关键】把所有站点的 AOB 一次性解析完再动手打补丁。
+    //
+    // ApplySPIRedirectPatches / ApplyIBVB* 是按地址升序改写的，自己的补丁会
+    // 把后面站点要匹配的字节改掉，导致后打的站点 AOB 命中数变少、index 越界，
+    // 最终静默漏打（AddRefVB / LockDynamicVB 就是这么漏的，读侧拿 NULL 崩在 d3d11）。
+    // -------------------------------------------------------------------
+    PreResolveSites();
 
     ApplySPIRedirectPatches();
     ApplyIBVBBasePatches();

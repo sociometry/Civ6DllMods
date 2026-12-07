@@ -129,7 +129,7 @@
 			<!-- .editorconfig 约定 charset=utf-8（无 BOM）；MSVC 对无 BOM 文件默认按系统代码页
 				解析，必须显式指定 /utf-8 才能正确编译全仓 UTF-8 无 BOM 源码 -->
 			<AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-			<AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+			<AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)include;$(SolutionDir)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
 			<LanguageStandard>stdcpp20</LanguageStandard>
 			<RuntimeLibrary>MultiThreaded</RuntimeLibrary>
 		</ClCompile>
@@ -154,7 +154,7 @@
 			<!-- .editorconfig 约定 charset=utf-8（无 BOM）；MSVC 对无 BOM 文件默认按系统代码页
 				解析，必须显式指定 /utf-8 才能正确编译全仓 UTF-8 无 BOM 源码 -->
 			<AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-			<AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+			<AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)include;$(SolutionDir)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
 			<LanguageStandard>stdcpp20</LanguageStandard>
 			<RuntimeLibrary>MultiThreaded</RuntimeLibrary>
 		</ClCompile>
@@ -167,20 +167,22 @@
 		</Link>
 	</ItemDefinitionGroup>
 	<ItemGroup>
+		<ClInclude Include="BugFix\TerrainRebake\TerrainRebake.h" />
 		<ClInclude Include="BugFix\UnlockModelLimit\UnlockModelLimit.h" />
 		<ClInclude Include="BugFix\UnlockModelLimit\UnlockModelLimit_Common.h" />
 		<ClInclude Include="BugFix\UnlockModelLimit\UnlockModelLimit_Dx11_Sites.h" />
 		<ClInclude Include="BugFix\UnlockModelLimit\UnlockModelLimit_Dx12_Sites.h" />
-		<ClInclude Include="APIExtension\ModConfig\ModConfig.h" />
-		<ClInclude Include="APIExtension\ModConfig\MiniJson.h" />
-		<ClInclude Include="APIExtension\ModConfig\ModConfigCore.h" />
+		<ClInclude Include="NewFeature\LuaAPI\ModConfig\ModConfig.h" />
+		<ClInclude Include="NewFeature\LuaAPI\ModConfig\MiniJson.h" />
+		<ClInclude Include="NewFeature\LuaAPI\ModConfig\ModConfigCore.h" />
 		<ClInclude Include="framework.h" />
 		<ClInclude Include="pch.h" />
 	</ItemGroup>
 	<ItemGroup>
+		<ClCompile Include="BugFix\TerrainRebake\TerrainRebake.cpp" />
 		<ClCompile Include="BugFix\UnlockModelLimit\UnlockModelLimit.cpp" />
 		<ClCompile Include="BugFix\UnlockModelLimit\UnlockModelLimit_Dx12.cpp" />
-		<ClCompile Include="APIExtension\ModConfig\ModConfig.cpp" />
+		<ClCompile Include="NewFeature\LuaAPI\ModConfig\ModConfig.cpp" />
 		<ClCompile Include="dllmain.cpp" />
 		<ClCompile Include="pch.cpp">
 			<PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>

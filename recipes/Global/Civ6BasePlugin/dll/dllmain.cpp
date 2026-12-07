@@ -6,8 +6,9 @@
 //     模块卸载由引擎或 Loader 完成，插件侧不做清理。
 #include "pch.h"
 #include "HookAPI.h"
+#include "BugFix/TerrainRebake/TerrainRebake.h"
 #include "BugFix/UnlockModelLimit/UnlockModelLimit.h"
-#include "APIExtension/ModConfig/ModConfig.h"
+#include "NewFeature/LuaAPI/ModConfig/ModConfig.h"
 
 extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 	// ABI 防御（docs/PLUGIN_GUIDE.md §3.1）
@@ -22,7 +23,7 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 			&HookAPI::IsImageLoaded,
 			&HookAPI::GetImageInfo,        // HookCurrentExeImage() 内部使用
 			&HookAPI::ResolveByRva,
-			&HookAPI::ResolveByPattern,    // ResolveSite 的 AOB 兜底
+			&HookAPI::ResolveByPattern,    // ResolveSite 的 AOB 兜底（已废弃：函数定位由 loader 匹配完成）
 			&HookAPI::InstallHook,
 			&HookAPI::Patch,
 			&HookAPI::Unpatch)) {
@@ -61,7 +62,18 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 	}
 
 	UnlockModelLimit_Init(api);
+	TerrainRebake_Init(api);
 	return 1;
+}
+
+// GameCore 类插件（TerrainTypeRefresh）通过消息总线请求「该刷新地形了」。
+// 本插件常驻 exe 域，是 Cell::Manager::GetCellRenderData 的合法调用者
+// —— 见 BugFix/TerrainRebake/TerrainRebake.h 顶部说明。
+// Loader 在 OnLoad 返回后自动以本插件 DLL 主文件名（Civ6BasePlugin_Global）
+// 完成消息注册，所以这里只需实现这个导出。
+extern "C" __declspec(dllexport)
+void OnMessage(const char* topic, const void* data, size_t len) {
+	TerrainRebake_OnMessage(topic, data, len);
 }
 
 BOOL APIENTRY DllMain(HMODULE, DWORD, LPVOID) {

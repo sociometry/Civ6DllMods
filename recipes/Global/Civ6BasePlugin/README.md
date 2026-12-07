@@ -22,12 +22,13 @@ Civilization VI 的「基础插件集」Global 侧，跑在 [Civ6DllLoader] runt
 | 模块 | 解决什么问题 |
 | --- | --- |
 | [UnlockModelLimit](dll/BugFix/UnlockModelLimit/README.md) | 引擎的模型 / 材质数量上限：原版资源一多就报错甚至渲染失败，装后可支撑更大的模组规模 |
+| TerrainRebake（开发中） | 运行时改地形类型后重写目标格的渲染材质槽。只处理单材质段的纯色地形，过渡格直接放弃；由 GameCore 侧 `TerrainTypeRefresh` 按需触发 |
 
-### APIExtension —— 补 Lua 接口
+### NewFeature / LuaAPI —— 补 Lua 接口
 
 | 模块 | 补什么接口 |
 | --- | --- |
-| [ModConfig](dll/APIExtension/ModConfig/README.md) | 一组开箱即用的键值持久化 Lua API，用来保存玩家设置与进度数据 |
+| [ModConfig](dll/NewFeature/LuaAPI/ModConfig/README.md) | 一组开箱即用的键值持久化 Lua API，用来保存玩家设置与进度数据 |
 
 ---
 
@@ -50,7 +51,12 @@ recipes/Global/Civ6BasePlugin/
     │   ├── UnlockModelLimit_Common.h        # 共享工具（Patch / 解码 / hook 安装 / 站点解析）
     │   ├── UnlockModelLimit.cpp             # DX11 分支
     │   └── UnlockModelLimit_Dx12.cpp        # DX12 分支
-    └── APIExtension/ModConfig/              + README.md
+    ├── BugFix/TerrainRebake/                （开发中，无独立 README）
+    │   ├── TerrainRebake.h                  # 入口声明 + 为什么重建几何这条路走不通
+    │   ├── TerrainRebake.cpp                # 材质槽改写；由 GameCore 侧 TerrainTypeRefresh 触发
+    │   ├── TerrainElemWindow*.h             # 地形元素窗口（平原 / 雪地）
+    │   └── TerrainHillsNoise.h
+    └── NewFeature/LuaAPI/ModConfig/         + README.md
         ├── MiniJson.h                       # 极简 JSON 容器 / 解析 / 序列化
         ├── ModConfigCore.h                  # 文件 IO + Lua 绑定（header-only）
         ├── ModConfig.h
