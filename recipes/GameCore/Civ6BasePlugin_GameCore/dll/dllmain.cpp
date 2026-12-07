@@ -107,10 +107,15 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 	PlotAPI_Init(api);
 
 	// ---- NewFeature / Requirement + Effect ----
-	// 两个旧自定义 Requirement + 冒烟桩 + 两个自定义 Effect。互不依赖，任一失败不影响其它。
+	// 两个自定义 Requirement + 两个自定义 Effect。互不依赖，任一失败不影响其它。
+	//
+	// 冒烟桩（REQUIREMENT_SMOKE_ALWAYS_MET / _NOT_MET）停用：它们只是验证
+	// RegisterRequirement 通路能走通的测试桩，没有实际游戏语义，注册进全局
+	// Requirement 表反而多出两个无意义条目。代码保留在 SmokeRequirement.cpp，
+	// 恢复时把下面两行放开。
 	CustomRequirement_InitPlayerProperty(api);
 	CustomRequirement_InitPlotRoute(api);
-	CustomRequirement_InitSmoke(api);
+	// CustomRequirement_InitSmoke(api);
 	AdjustPlotPropertyEffect_Init(api);
 	TriggerEventEffect_Init(api);
 
@@ -136,7 +141,7 @@ extern "C" __declspec(dllexport) void OnUnload() {
 	PlotAPI_Shutdown();
 	CustomRequirement_ShutdownPlayerProperty();
 	CustomRequirement_ShutdownPlotRoute();
-	CustomRequirement_ShutdownSmoke();
+	// CustomRequirement_ShutdownSmoke();   // 与上面的 _InitSmoke 一同停用
 	AdjustPlotPropertyEffect_Shutdown();
 	TriggerEventEffect_Shutdown();
 }
