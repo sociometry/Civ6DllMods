@@ -83,9 +83,7 @@ namespace {
 //     · 建新建筑时本来就没有旧巨作，"恢复"是多余的；
 //     · 拆建筑时 Remove 之后的暂存会一直残留，等下个同 buildType 的 Add 误消费。
 //   钩这一个 public 函数，入口存一份、出口填回去，语义最干净。
-constexpr HookInfo kTargetChange = HookName(
-	"GameCore::City::Buildings::ChangeExtraGreatWorkSlots",
-	"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 30 48 8D B9 E0 00 00 00");
+constexpr HookInfo kTargetChange = HookName("GameCore::City::Buildings::ChangeExtraGreatWorkSlots");
 
 constexpr uint8_t kSigChange[20] = {
 	0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10,

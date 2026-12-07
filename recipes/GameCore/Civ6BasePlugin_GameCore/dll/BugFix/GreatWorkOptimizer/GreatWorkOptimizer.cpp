@@ -6,7 +6,7 @@
 //   1) 删除已从 HookAPI.h 移除的 RegisterGameCoreReady / RegisterGameCoreTeardown：
 //      本工程是 GameCore 插件，OnLoad 执行时 GameCore 已加载完毕，代际回调没有意义；
 //      退局时 Loader 按 owner 自动回滚钩子。
-//   2) 取址从"裸 RVA + 序言特征码"改为 HookName(符号) + AOB 兜底（见 Common/GameCoreResolve.h）：
+//   2) 取址从"裸 RVA + 序言特征码"改为 HookName(符号) + AOB 兜底（已废弃：函数定位由 loader 匹配完成）（见 Common/GameCoreResolve.h）：
 //      裸 RVA 在符号库与当前映像对不上时会被 Loader 原样透传，等于把钩子装到错误函数上。
 //   3) 人类玩家判定改为按符号名解析 Player::Instance::IsHuman（直调用，不装钩），
 //      解析失败时人类跳过分支自动失效
@@ -42,25 +42,22 @@ namespace {
 
 // GameCore::AI::CultureAi_GreatWorks::Execute —— 虚函数，函数体很大（3374 字节），
 // 前导 24 字节在当前版本唯一。
-constexpr HookInfo kTargetExecute = HookName(
-	"GameCore::AI::CultureAi_GreatWorks::Execute",
-	"48 8B C4 48 89 48 08 55 53 57 48 8D A8 C8 FC FF FF 48 81 EC 20 04 00 00");
+constexpr HookInfo kTargetExecute = HookName("GameCore::AI::CultureAi_GreatWorks::Execute");
 
 // bounded_knapsack<GreatWorkComboInfo*, lambda, lambda> —— 模板实例，符号名含 lambda 编号，
 // 跨编译单元可能漂移，AOB 是主定位手段。
-constexpr HookInfo kTargetKnapsack = HookName(
-	"GameCore::BOUNDEDKNAPSACK_ALGORITHM::bounded_knapsack",
-	"44 89 44 24 18 55 57 41 55 41 57 48 8D 6C 24 C8 48 81 EC 38 01 00 00");
+// 【符号名】这是模板函数，符号库里只有实例化名字。写不带实参的
+// "GameCore::BOUNDEDKNAPSACK_ALGORITHM::bounded_knapsack" 查不到，
+// 必须写全 <GreatWorkComboInfo*, _lambda_1157..., _lambda_0fb5...>（RVA 0x422BD0）。
+constexpr HookInfo kTargetKnapsack = HookName("GameCore::BOUNDEDKNAPSACK_ALGORITHM::bounded_knapsack<GameCore::AI::GreatWorkComboInfo *,_lambda_1157cf8a79c74fd7819285113b4704be_,_lambda_0fb54f44a74b25242a3a034d837dc2ff_>");
 
 // GameCore::Definitions::GetBuildingDefinitions —— 尾调用包装器，序言稳定。
-constexpr HookInfo kTargetBuildingDefs = HookName(
-	"GameCore::Definitions::GetBuildingDefinitions",
-	"48 83 EC 28 E8 ?? ?? ?? ?? 48 05 20 04 00 00 48 83 C4 28 C3");
+constexpr HookInfo kTargetBuildingDefs = HookName("GameCore::Definitions::GetBuildingDefinitions");
 
 // GameCore::Player::Instance::IsHuman —— 纯函数，直调用（不装钩）。
 // 序言：sub rsp,28h; mov edx,[rcx+0D8h]（+0xD8 = PlayerID，与遍历链的认知互证）。
 // 注意：该前缀在当前映像里有 7 处同形命中（引擎把这段"取玩家配置"的样板内联了很多份），
-// 所以**不带 AOB 兜底**——带上只会随机命中别的函数。符号名本身唯一，够用。
+// 所以**不带 AOB 兜底（已废弃：函数定位由 loader 匹配完成）**——带上只会随机命中别的函数。符号名本身唯一，够用。
 constexpr HookInfo kTargetPlayerIsHuman =
 	HookName("GameCore::Player::Instance::IsHuman");
 
@@ -258,11 +255,11 @@ void GreatWorkOptimizer_Init(HookAPI* api) {
 	// 注意：这里不做序言校验 —— 入口可能已被其它插件 hook/patch 改写，
 	// 比对原始字节会误判成"游戏更新了"。详见 Common/GameCoreResolve.h 顶部说明。
 	g_getBuildingDefinitions = gc::Resolve<GetBuildingDefinitionsFn>(
-		api, kHookImageGameCoreXP2, kTargetBuildingDefs, 16);
+		api, kHookImageGameCoreXP2, kTargetBuildingDefs);
 
 	// 人类玩家判定：只靠符号名（该符号唯一）。
 	g_playerIsHuman = gc::Resolve<PlayerIsHumanFn>(api, kHookImageGameCoreXP2,
-		kTargetPlayerIsHuman, 16);
+		kTargetPlayerIsHuman);
 
 	unsigned installed = 0;
 

@@ -28,27 +28,37 @@ Civilization VI 的 **GameCore 生命周期插件工程**，跑在 [Civ6DllLoade
 | [GreatWorkModifierAttach](dll/BugFix/GreatWorkModifierAttach/README.md) | 巨作创建后不触发挂在它身上的 Modifier（伟人激活与 Lua 接口两条路） |
 | [InitUnitReturn](dll/BugFix/InitUnitReturn/README.md) | `InitUnitValidAdjacentHex` 返回 nil，拿不到建出来的单位 |
 | [UnitDamageCap](dll/BugFix/UnitDamageCap/README.md) | 单位生命值超过 100 后伤害打不死 |
+| [TerrainTypeRefresh](dll/BugFix/TerrainTypeRefresh/README.md) **（开发中）** | Lua `SetTerrainType` 改了地形，3D 模型与水面材质却不刷新 |
+| [PeaceOnElimination](dll/BugFix/PeaceOnElimination/README.md) | 用击败对手的方式结束战争时，和平类 Requirement 不刷新（只能靠手动和谈） |
 
-### APIExtension —— 补 Lua 接口
+### NewFeature / LuaAPI —— 补 Lua 接口
 
 | 模块 | 补什么接口 |
 | --- | --- |
-| [GreatWorkAPI](dll/APIExtension/GreatWorkAPI/README.md) | `GreatWorkManager.AddGreatWork` / `AddGreatWorkToCity` / `RemoveGreatWork`（支持同种巨作多份） |
-| [ModifierManagerAPI](dll/APIExtension/ModifierManagerAPI/README.md) | `unit:AttachModifierByID` / `ModifierManager.DetachModifierByID` / `GetCount` |
-| [UnitLevelAPI](dll/APIExtension/UnitLevelAPI/README.md) | `unit:GetExperience():SetLevel(n)` |
-| [GovernorAPI](dll/APIExtension/GovernorAPI/README.md) | `Player:GetGovernors():SetAvailableGovPoints(n)` |
-| [PlotAPI](dll/APIExtension/PlotAPI/README.md) | `Plot:ChangeAppeal(n)`（累加增量，不改真实数据） |
+| [GreatWorkAPI](dll/NewFeature/LuaAPI/GreatWorkAPI/README.md) | `GreatWorkManager.AddGreatWork` / `AddGreatWorkToCity` / `RemoveGreatWork`（支持同种巨作多份） |
+| [ModifierManagerAPI](dll/NewFeature/LuaAPI/ModifierManagerAPI/README.md) | `unit:AttachModifierByID` / `ModifierManager.DetachModifierByID` / `GetCount` |
+| [UnitLevelAPI](dll/NewFeature/LuaAPI/UnitLevelAPI/README.md) | `unit:GetExperience():SetLevel(n)` |
+| [GovernorAPI](dll/NewFeature/LuaAPI/GovernorAPI/README.md) | `Player:GetGovernors():SetAvailableGovPoints(n)` |
+| [PlotAPI](dll/NewFeature/LuaAPI/PlotAPI/README.md) | `Plot:ChangeAppeal(n)`（累加增量，不改真实数据） |
 
-### GameplayExtension —— 新增引擎本来没有的游戏对象
+### NewFeature / Requirement —— 新增引擎本来没有的判断条件
 
 | 模块 | 注册什么 |
 | --- | --- |
-| [CustomRequirement](dll/GameplayExtension/CustomRequirement/README.md) | 两个自定义 **Requirement**：`REQUIREMENT_PLAYER_PROPERTY_MATCHES`（玩家动态属性阈值）、`REQUIREMENT_PLOT_ROUTE_TYPE_MATCHES`（地块道路类型）。前者装 4 个钩，后者装 3 个 |
-| [AdjustPlotPropertyEffect](dll/GameplayExtension/AdjustPlotPropertyEffect/README.md) | 一个自定义 **Effect**：`EFFECT_ADJUST_PLOT_PROPERTY`（改地块动态属性）。不改钩子，靠克隆 `AdjustUnitProperty` 的工厂与效果虚表 |
+| [SmokeRequirement](dll/NewFeature/Requirement/SmokeRequirement.cpp) | `REQUIREMENT_SMOKE_ALWAYS_MET` / `_NOT_MET`：走 Loader `RegisterRequirement` 的**新模板**参考实现，两个 requirement 共用回调、只靠 SQL 的 `Met=1/0` 区分 |
+| [PlayerPropertyMatches](dll/NewFeature/Requirement/PlayerPropertyMatches.h) | `REQUIREMENT_PLAYER_PROPERTY_MATCHES`：玩家动态属性阈值（旧模板，装 4 个钩） |
+| [PlotRouteTypeMatches](dll/NewFeature/Requirement/PlotRouteTypeMatches.h) | `REQUIREMENT_PLOT_ROUTE_TYPE_MATCHES`：地块道路类型（旧模板，装 3 个钩） |
 
-> 这两类做的是**同一件事的两面**：`Requirement` 决定「条件是否成立」，`Effect` 决定「成立后做什么」。
-> 两者都要往 `GameEffects` 的注册表里注入自定义对象，所以归在同一个 `GameplayExtension` 下。
-> 配套 SQL 示范在 `Civ6Mod/Data/Gameplay.sql`。
+### NewFeature / Effect —— 新增引擎本来没有的效果
+
+| 模块 | 注册什么 |
+| --- | --- |
+| [AdjustPlotPropertyEffect](dll/NewFeature/Effect/AdjustPlotPropertyEffect/README.md) | `EFFECT_ADJUST_PLOT_PROPERTY`（改地块动态属性），走 Loader `RegisterModifierEffect` |
+| [TriggerEventEffect](dll/NewFeature/Effect/TriggerEventEffect/README.md) **（开发中）** | `EFFECT_TRIGGER_EVENT_BY_ID`：自建 Effect 的通用模板，不依赖 donor 结构 |
+
+> `Requirement` 与 `Effect` 是**同一件事的两面**：前者决定「条件是否成立」，后者决定「成立后做什么」。
+> 两者都往 `GameEffects` 的注册表里注入自定义对象，所以同属 `NewFeature`，但按职责分成
+> `Requirement/` 与 `Effect/` 两个子目录。配套 SQL 示范在 `Civ6Mod/Data/Gameplay.sql`。
 
 ---
 
@@ -101,13 +111,23 @@ recipes/GameCore/Civ6BasePlugin_GameCore/
     │   ├── GreatWorkPreserve/     + README.md
     │   ├── GreatWorkModifierAttach/ + README.md
     │   ├── InitUnitReturn/        + README.md
-    │   └── UnitDamageCap/         + README.md
-    └── APIExtension/
-        ├── GreatWorkAPI/          + README.md
-        ├── ModifierManagerAPI/    + README.md
-        ├── UnitLevelAPI/          + README.md
-        ├── GovernorAPI/           + README.md
-        └── PlotAPI/               + README.md
+    │   ├── UnitDamageCap/         + README.md
+    │   ├── TerrainTypeRefresh/    + README.md （开发中）
+    │   └── PeaceOnElimination/    + README.md
+    └── NewFeature/                          # 新增引擎本来没有的东西
+        ├── LuaAPI/                          # 补 Lua 接口
+        │   ├── GreatWorkAPI/          + README.md
+        │   ├── ModifierManagerAPI/    + README.md
+        │   ├── UnitLevelAPI/          + README.md
+        │   ├── GovernorAPI/           + README.md
+        │   └── PlotAPI/               + README.md
+        ├── Requirement/                     # 自定义 Requirement（判断条件）
+        │   ├── PlayerPropertyMatches.{h,cpp}
+        │   ├── PlotRouteTypeMatches.{h,cpp}
+        │   └── SmokeRequirement.{h,cpp}     # 新模板参考实现
+        └── Effect/                          # 自定义 Effect（生效动作）
+            ├── AdjustPlotPropertyEffect/ + README.md
+            └── TriggerEventEffect/    + README.md （开发中）
 ```
 
 ---

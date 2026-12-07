@@ -4,7 +4,7 @@
 // ---------------------------------------------------------------------------
 // 缺陷
 // ---------------------------------------------------------------------------
-// XP2 的 GameCore::Unit::Instance::SetDamage（RVA 0x3A5A60）：
+// XP2 的 GameCore::Unit::Instance::SetDamage（RVA 0x3A5320）：
 //
 //   13f3c5a79  mov esi, [rcx+4C0h]                    ; old = m_iDamage
 //   13f3c5a82  xor edx, edx                           ; Range 下界 = 0
@@ -50,10 +50,10 @@
 // ---------------------------------------------------------------------------
 // 定位（已用 tools/rva_to_symbol.exe 核对）
 // ---------------------------------------------------------------------------
-//   SetDamage        RVA 0x3A5A60   GameCore::Unit::Instance::SetDamage
-//   hook 点          RVA 0x3A5A87   SetDamage+0x27
-//   跳回点           RVA 0x3A5A8E   SetDamage+0x2E，call Utilities::Range
-//   GetMaxDamage     RVA 0x3A39A0   GameCore::Unit::Instance::GetMaxDamage
+//   SetDamage        RVA 0x3A5320   GameCore::Unit::Instance::SetDamage
+//   hook 点          RVA 0x3A5347   SetDamage+0x27
+//   跳回点           RVA 0x3A534E   SetDamage+0x2E，call Utilities::Range
+//   GetMaxDamage     RVA 0x3A3260   GameCore::Unit::Instance::GetMaxDamage
 //
 // 线程模型：全部在游戏主线程。
 
@@ -82,21 +82,17 @@ __declspec(allocate(".uhook")) alignas(4096) unsigned char g_detourCode[4096];
 
 constexpr size_t kDetourCapacity = sizeof(g_detourCode);
 
-constexpr HookInfo kTargetSetDamage = HookName(
-	"GameCore::Unit::Instance::SetDamage",
-	"48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 44 8B CA 8B B1 C0 04 00 00");
+constexpr HookInfo kTargetSetDamage = HookName("GameCore::Unit::Instance::SetDamage");
 constexpr uint8_t kSigSetDamage[8] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74 };
 
-constexpr HookInfo kTargetGetMaxDamage = HookName(
-	"GameCore::Unit::Instance::GetMaxDamage",
-	"48 83 EC 28 48 81 C1 F0 01 00 00 BA 11 C7 3F 7D");
+constexpr HookInfo kTargetGetMaxDamage = HookName("GameCore::Unit::Instance::GetMaxDamage");
 constexpr uint8_t kSigGetMaxDamage[8] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0x81, 0xC1, 0xF0 };
 
-// hook 点：SetDamage+0x27（0x3A5A87），被替换的是
+// hook 点：SetDamage+0x27（0x3A5347），被替换的是
 //   44 8B 80 E8 01 00 00   mov r8d, [rax+1E8h]
 constexpr size_t OFF_HOOK = 0x27;
 constexpr uint8_t kExpectAtHook[7] = { 0x44, 0x8B, 0x80, 0xE8, 0x01, 0x00, 0x00 };
-// 跳回点：SetDamage+0x2E（0x3A5A8E），call Utilities::Range
+// 跳回点：SetDamage+0x2E（0x3A534E），call Utilities::Range
 constexpr size_t OFF_RESUME = 0x2E;
 
 typedef int(__fastcall* GetMaxDamageFn)(void* unit);

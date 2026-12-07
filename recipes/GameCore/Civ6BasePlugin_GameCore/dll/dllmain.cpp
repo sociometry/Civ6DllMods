@@ -22,13 +22,21 @@
 #include "BugFix/InitUnitReturn/InitUnitReturn.h"
 #include "BugFix/GreatWorkYieldStack/GreatWorkYieldStack.h"
 #include "BugFix/UnitDamageCap/UnitDamageCap.h"
-#include "APIExtension/GreatWorkAPI/GreatWorkAPI.h"
-#include "APIExtension/ModifierManagerAPI/ModifierManagerAPI.h"
-#include "APIExtension/UnitLevelAPI/UnitLevelAPI.h"
-#include "APIExtension/GovernorAPI/GovernorAPI.h"
-#include "APIExtension/PlotAPI/PlotAPI.h"
-#include "GameplayExtension/CustomRequirement/CustomRequirement.h"
-#include "GameplayExtension/AdjustPlotPropertyEffect/AdjustPlotPropertyEffect.h"
+#include "BugFix/TerrainTypeRefresh/TerrainTypeRefresh.h"
+#include "BugFix/PeaceOnElimination/PeaceOnElimination.h"
+#include "NewFeature/LuaAPI/GreatWorkAPI/GreatWorkAPI.h"
+#include "NewFeature/LuaAPI/ModifierManagerAPI/ModifierManagerAPI.h"
+#include "NewFeature/LuaAPI/UnitLevelAPI/UnitLevelAPI.h"
+#include "NewFeature/LuaAPI/GovernorAPI/GovernorAPI.h"
+#include "NewFeature/LuaAPI/PlotAPI/PlotAPI.h"
+#include "Civ6SDK/Core/Init.h"
+#include "Civ6SDK/GameCore/Effects/Objects.h"
+
+#include "NewFeature/Requirement/PlayerPropertyMatches.h"
+#include "NewFeature/Requirement/PlotRouteTypeMatches.h"
+#include "NewFeature/Requirement/SmokeRequirement.h"
+#include "NewFeature/Effect/AdjustPlotPropertyEffect/AdjustPlotPropertyEffect.h"
+#include "NewFeature/Effect/TriggerEventEffect/TriggerEventEffect.h"
 
 extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 	// ABI 防御必须最先做（docs/PLUGIN_GUIDE.md §3.1）
@@ -65,6 +73,10 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 		return 0;
 	}
 
+	// Civ6SDK 只做一件事：把 api 存起来，让 GameCoreFunction / ExeFunction 能按需解析。
+	// 不解析任何符号、不分配内存，放在最前面没有副作用。
+	Civ6SDK::Init(api);
+
 	api->Log("%s", "Civ6BasePlugin_GameCore: OnLoad");
 
 	// ---- BugFix ----
@@ -75,19 +87,23 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 	GreatWorkModifierAttach_Init(api);
 	InitUnitReturn_Init(api);
 	UnitDamageCap_Init(api);
+	TerrainTypeRefresh_Init(api);
+	PeaceOnElimination_Init(api);
 
-	// ---- APIExtension ----
+	// ---- NewFeature / LuaAPI ----
 	GreatWorkAPI_Init(api);
 	ModifierManagerAPI_Init(api);
 	UnitLevelAPI_Init(api);
 	GovernorAPI_Init(api);
 	PlotAPI_Init(api);
 
-	// ---- GameplayExtension ----
-	// 两个自定义 Requirement + 一个自定义 Effect。三者互不依赖，任一失败不影响其它。
+	// ---- NewFeature / Requirement + Effect ----
+	// 两个旧自定义 Requirement + 冒烟桩 + 两个自定义 Effect。互不依赖，任一失败不影响其它。
 	CustomRequirement_InitPlayerProperty(api);
 	CustomRequirement_InitPlotRoute(api);
+	CustomRequirement_InitSmoke(api);
 	AdjustPlotPropertyEffect_Init(api);
+	TriggerEventEffect_Init(api);
 
 	api->Log("%s", "Civ6BasePlugin_GameCore: loaded");
 	return 1;
@@ -102,6 +118,8 @@ extern "C" __declspec(dllexport) void OnUnload() {
 	GreatWorkModifierAttach_Shutdown();
 	InitUnitReturn_Shutdown();
 	UnitDamageCap_Shutdown();
+	TerrainTypeRefresh_Shutdown();
+	PeaceOnElimination_Shutdown();
 	GreatWorkAPI_Shutdown();
 	ModifierManagerAPI_Shutdown();
 	UnitLevelAPI_Shutdown();
@@ -109,7 +127,9 @@ extern "C" __declspec(dllexport) void OnUnload() {
 	PlotAPI_Shutdown();
 	CustomRequirement_ShutdownPlayerProperty();
 	CustomRequirement_ShutdownPlotRoute();
+	CustomRequirement_ShutdownSmoke();
 	AdjustPlotPropertyEffect_Shutdown();
+	TriggerEventEffect_Shutdown();
 }
 
 BOOL APIENTRY DllMain(HMODULE, DWORD, LPVOID) {

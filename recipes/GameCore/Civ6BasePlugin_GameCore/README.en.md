@@ -28,6 +28,8 @@ Every module has its own README explaining which defect it fixes, how it is loca
 | [GreatWorkModifierAttach](dll/BugFix/GreatWorkModifierAttach/README.md) | Modifiers attached to a Great Work are not triggered after the Great Work is created (both the Great Person activation path and the Lua interface path) |
 | [InitUnitReturn](dll/BugFix/InitUnitReturn/README.md) | `InitUnitValidAdjacentHex` returns nil, so the created unit cannot be obtained |
 | [UnitDamageCap](dll/BugFix/UnitDamageCap/README.md) | Once unit HP exceeds 100, damage cannot kill |
+| [TerrainTypeRefresh](dll/BugFix/TerrainTypeRefresh/README.md) | Lua `SetTerrainType` changes the terrain, but the 3D model and water material never refresh |
+| [PeaceOnElimination](dll/BugFix/PeaceOnElimination/README.md) | Peace-related Requirements never refresh when a war ends by eliminating the opponent (only a negotiated peace works) |
 
 ### APIExtension — Adding Lua interfaces
 
@@ -102,7 +104,9 @@ recipes/GameCore/Civ6BasePlugin_GameCore/
     │   ├── GreatWorkPreserve/     + README.md
     │   ├── GreatWorkModifierAttach/ + README.md
     │   ├── InitUnitReturn/        + README.md
-    │   └── UnitDamageCap/         + README.md
+    │   ├── UnitDamageCap/         + README.md
+    │   ├── TerrainTypeRefresh/    + README.md
+    │   └── PeaceOnElimination/    + README.md
     └── APIExtension/
         ├── GreatWorkAPI/          + README.md
         ├── ModifierManagerAPI/    + README.md

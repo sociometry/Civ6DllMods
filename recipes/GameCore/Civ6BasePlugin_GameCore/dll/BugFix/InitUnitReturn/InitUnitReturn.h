@@ -9,11 +9,11 @@ struct HookAPI;
 //       调用方拿到 nil，无法再对该单位做任何事。
 //
 // 根因（IDA 反汇编实证）：两个函数都 return 1，但只有一个真往 Lua 栈压了值。
-//   lInitUnit（RVA 0x701480）尾部：
+//   lInitUnit（RVA 0x7014c0）尾部：
 //       Dispatch(UnitPlaced);
 //       ScopedInstance<IUnit,Unit::Instance>::Push(L, unit);
 //       return 1;                     ← 真压了 1 个值
-//   lInitUnitValidAdjacentHex（RVA 0x7015C0）尾部：
+//   lInitUnitValidAdjacentHex（RVA 0x701600）尾部：
 //       Placement::Set(unit, coord, 0, 0);
 //       Dispatch(UnitPlaced);
 //       mov eax, 1; ... retn          ← 声明返回 1 个值，栈上却什么都没有

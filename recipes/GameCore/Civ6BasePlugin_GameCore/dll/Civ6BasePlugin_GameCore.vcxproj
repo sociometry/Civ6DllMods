@@ -59,7 +59,7 @@
 			<ConformanceMode>true</ConformanceMode>
 			<PrecompiledHeader>Use</PrecompiledHeader>
 			<PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-			<AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+			<AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)include;$(SolutionDir)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
 			<LanguageStandard>stdcpp20</LanguageStandard>
 			<AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
 		</ClCompile>
@@ -82,7 +82,7 @@
 			<ConformanceMode>true</ConformanceMode>
 			<PrecompiledHeader>Use</PrecompiledHeader>
 			<PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-			<AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+			<AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)include;$(SolutionDir)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
 			<LanguageStandard>stdcpp20</LanguageStandard>
 			<AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
 		</ClCompile>
@@ -102,15 +102,19 @@
 		<ClInclude Include="BugFix\InitUnitReturn\InitUnitReturn.h" />
 		<ClInclude Include="BugFix\GreatWorkYieldStack\GreatWorkYieldStack.h" />
 		<ClInclude Include="BugFix\UnitDamageCap\UnitDamageCap.h" />
-		<ClInclude Include="APIExtension\GreatWorkAPI\GreatWorkAPI.h" />
-		<ClInclude Include="APIExtension\ModifierManagerAPI\ModifierManagerAPI.h" />
-		<ClInclude Include="APIExtension\UnitLevelAPI\UnitLevelAPI.h" />
-		<ClInclude Include="APIExtension\GovernorAPI\GovernorAPI.h" />
-		<ClInclude Include="APIExtension\PlotAPI\PlotAPI.h" />
-		<ClInclude Include="GameplayExtension\AdjustPlotPropertyEffect\AdjustPlotPropertyEffect.h" />
-		<ClInclude Include="GameplayExtension\CustomRequirement\CustomRequirement.h" />
+		<ClInclude Include="BugFix\TerrainTypeRefresh\TerrainTypeRefresh.h" />
+		<ClInclude Include="BugFix\PeaceOnElimination\PeaceOnElimination.h" />
+		<ClInclude Include="NewFeature\LuaAPI\GreatWorkAPI\GreatWorkAPI.h" />
+		<ClInclude Include="NewFeature\LuaAPI\ModifierManagerAPI\ModifierManagerAPI.h" />
+		<ClInclude Include="NewFeature\LuaAPI\UnitLevelAPI\UnitLevelAPI.h" />
+		<ClInclude Include="NewFeature\LuaAPI\GovernorAPI\GovernorAPI.h" />
+		<ClInclude Include="NewFeature\LuaAPI\PlotAPI\PlotAPI.h" />
+		<ClInclude Include="NewFeature\Effect\AdjustPlotPropertyEffect\AdjustPlotPropertyEffect.h" />
+		<ClInclude Include="NewFeature\Effect\TriggerEventEffect\TriggerEventEffect.h" />
+		<ClInclude Include="NewFeature\Requirement\PlayerPropertyMatches.h" />
+		<ClInclude Include="NewFeature\Requirement\PlotRouteTypeMatches.h" />
+		<ClInclude Include="NewFeature\Requirement\SmokeRequirement.h" />
 		<ClInclude Include="Common\GameCoreResolve.h" />
-		<ClInclude Include="HookAPI.h" />
 		<ClInclude Include="framework.h" />
 		<ClInclude Include="pch.h" />
 	</ItemGroup>
@@ -122,14 +126,18 @@
 		<ClCompile Include="BugFix\InitUnitReturn\InitUnitReturn.cpp" />
 		<ClCompile Include="BugFix\GreatWorkYieldStack\GreatWorkYieldStack.cpp" />
 		<ClCompile Include="BugFix\UnitDamageCap\UnitDamageCap.cpp" />
-		<ClCompile Include="APIExtension\GreatWorkAPI\GreatWorkAPI.cpp" />
-		<ClCompile Include="APIExtension\ModifierManagerAPI\ModifierManagerAPI.cpp" />
-		<ClCompile Include="APIExtension\UnitLevelAPI\UnitLevelAPI.cpp" />
-		<ClCompile Include="APIExtension\GovernorAPI\GovernorAPI.cpp" />
-		<ClCompile Include="APIExtension\PlotAPI\PlotAPI.cpp" />
-		<ClCompile Include="GameplayExtension\AdjustPlotPropertyEffect\AdjustPlotProperty.cpp" />
-		<ClCompile Include="GameplayExtension\CustomRequirement\PlayerPropertyMatches.cpp" />
-		<ClCompile Include="GameplayExtension\CustomRequirement\PlotRouteTypeMatches.cpp" />
+		<ClCompile Include="BugFix\TerrainTypeRefresh\TerrainTypeRefresh.cpp" />
+		<ClCompile Include="BugFix\PeaceOnElimination\PeaceOnElimination.cpp" />
+		<ClCompile Include="NewFeature\LuaAPI\GreatWorkAPI\GreatWorkAPI.cpp" />
+		<ClCompile Include="NewFeature\LuaAPI\ModifierManagerAPI\ModifierManagerAPI.cpp" />
+		<ClCompile Include="NewFeature\LuaAPI\UnitLevelAPI\UnitLevelAPI.cpp" />
+		<ClCompile Include="NewFeature\LuaAPI\GovernorAPI\GovernorAPI.cpp" />
+		<ClCompile Include="NewFeature\LuaAPI\PlotAPI\PlotAPI.cpp" />
+		<ClCompile Include="NewFeature\Effect\AdjustPlotPropertyEffect\AdjustPlotProperty.cpp" />
+		<ClCompile Include="NewFeature\Effect\TriggerEventEffect\TriggerEventEffect.cpp" />
+		<ClCompile Include="NewFeature\Requirement\SmokeRequirement.cpp" />
+		<ClCompile Include="NewFeature\Requirement\PlayerPropertyMatches.cpp" />
+		<ClCompile Include="NewFeature\Requirement\PlotRouteTypeMatches.cpp" />
 		<ClCompile Include="dllmain.cpp" />
 		<ClCompile Include="pch.cpp">
 			<PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>

@@ -7,7 +7,7 @@
 // 相对上一版的改动（兼容性修复）：
 //   1) 删除 RegisterGameCoreReady / RegisterGameCoreTeardown：本工程是 GameCore 插件，
 //      OnLoad 时 GameCore 已就绪，代际回调没有意义；退局由 Loader 按 owner 回滚。
-//   2) 取址改为「符号名（含修饰名）为主 + AOB 兜底」，
+//   2) 取址改为「符号名（含修饰名）为主 + AOB 兜底（已废弃：函数定位由 loader 匹配完成）」，
 //      不再依赖裸 RVA（见 Common/GameCoreResolve.h）。
 //   3) 缓存表加容量上限，避免异常哈希把表撑爆。
 //
@@ -53,13 +53,9 @@ namespace {
 // ---------------------------------------------------------------------------
 // 目标描述
 // ---------------------------------------------------------------------------
-constexpr HookInfo kTargetNameToSlot = HookName(
-	"GameCore::Definition::Utility::NameToGreatWorkSlotType",
-	"81 F9 C9 7B 6C 2F 7F 45 74 3C 81 F9 48 C8 BF 8A");
+constexpr HookInfo kTargetNameToSlot = HookName("?NameToGreatWorkSlotType@Utility@Definition@GameCore@@SA?AW4GreatWorkSlotTypes@3@H@Z");
 
-constexpr HookInfo kTargetNameToObject = HookName(
-	"GameCore::Definition::Utility::NameToGreatWorkObjectType",
-	"81 F9 A8 B7 AF 05 7F 54 74 4B 81 F9 7F D4 69 88");
+constexpr HookInfo kTargetNameToObject = HookName("?NameToGreatWorkObjectType@Utility@Definition@GameCore@@SA?AW4GreatWorkObjectTypes@3@H@Z");
 
 // 数据驱动解析器：只认修饰名（demangled 名里的 GetIndex_25/_26 序号是 IDA 的编号，
 // 不属于引擎符号，跨版本会变）。
@@ -153,7 +149,7 @@ void GreatWorkTypeLookup_Init(HookAPI* api) {
 		// 数据驱动解析器：只靠修饰名精确匹配。
 		// 不做序言校验 —— 入口可能被其它插件 hook/patch 改写，比对会误判。
 		// 详见 Common/GameCoreResolve.h 顶部说明。
-		void* getIndex = gc::Resolve<void*>(api, kHookImageGameCoreXP2, *t.getIndexInfo, 16);
+		void* getIndex = gc::Resolve<void*>(api, kHookImageGameCoreXP2, *t.getIndexInfo);
 		if (!getIndex) {
 			api->Log("[GreatWorkTypeLookup] %s: data-driven resolver unavailable"
 				" - falling back to the hardcoded table only", t.label);

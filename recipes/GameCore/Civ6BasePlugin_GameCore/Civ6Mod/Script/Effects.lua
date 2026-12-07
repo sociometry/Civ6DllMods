@@ -23,3 +23,31 @@ end
 
 Events.ImprovementAddedToMap.Add(OnImprovementAddedToMap)
 Events.ImprovementRemovedFromMap.Add(OnImprovementRemovedFromMap)
+
+--------------------------------------------------------------------------
+-- 自建 Create 验收桩的观察点（Data/Gameplay.sql 的 C 段）。
+--
+-- ALWAYS_MET 给玩家 +100 金币/回合，ALWAYS_NOT_MET 给 +100 文化/回合（阴性对照）。
+-- 只在玩家 0 首次回合激活时打印一次，用来和界面上的顶栏数字对账。
+--------------------------------------------------------------------------
+local smokeReported = false
+
+local function ReportSmokeYields(playerID)
+    local player = Players[playerID]
+    if player == nil then
+        return
+    end
+    print("SMOKE_YIELDS", playerID,
+        "treasury=" .. tostring(player:GetTreasury()),
+        "culture=" .. tostring(player:GetCulture()))
+end
+
+local function OnPlayerTurnActivatedForSmoke(playerID, isFirstTimeThisTurn)
+    if smokeReported or not isFirstTimeThisTurn or playerID ~= 0 then
+        return
+    end
+    smokeReported = true
+    ReportSmokeYields(playerID)
+end
+
+Events.PlayerTurnActivated.Add(OnPlayerTurnActivatedForSmoke)

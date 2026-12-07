@@ -5,7 +5,7 @@
 // 相对上一版的改动（兼容性修复）：
 //   1) 删除 RegisterGameCoreReady / RegisterGameCoreTeardown（本工程是 GameCore 插件，
 //      OnLoad 时 GameCore 已就绪；退局由 Loader 按 owner 回滚钩子）；
-//   2) 取址改为「符号名为主 + AOB 兜底」，不再依赖裸 RVA。
+//   2) 取址改为「符号名为主 + AOB 兜底（已废弃：函数定位由 loader 匹配完成）」，不再依赖裸 RVA。
 //
 // 反编译核实（当前 Steam 版 GameCore_XP2_FinalRelease.dll IDB）：
 //
@@ -38,9 +38,7 @@
 
 namespace {
 
-constexpr HookInfo kTargetYieldChange = HookName(
-	"GameCore::City::Culture::GetGreatWorkYieldChange",
-	"48 8B 41 68 4C 8B 49 70 49 3B C1 74 1A 39 10 75 0C");
+constexpr HookInfo kTargetYieldChange = HookName("?GetGreatWorkYieldChange@Culture@City@GameCore@@QEBAHW4GreatWorkObjectTypes@3@W4YieldTypes@3@@Z");
 
 constexpr uint8_t kSigYieldChange[8] = { 0x48, 0x8B, 0x41, 0x68, 0x4C, 0x8B, 0x49, 0x70 };
 

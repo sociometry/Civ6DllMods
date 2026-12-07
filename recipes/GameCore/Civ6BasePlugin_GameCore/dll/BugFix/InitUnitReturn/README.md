@@ -87,7 +87,7 @@ if (topAfter - topBefore >= pushed) {
 
 ## 目标
 
-| 目标 | RVA | 取址方式 | AOB 兜底 |
+| 目标 | RVA | 取址方式 | AOB 兜底（历史记录，函数已不再需要） |
 | --- | --- | --- | --- |
 | `Lua::IUnitManager::lInitUnitValidAdjacentHex` | `0x7015C0` | 符号名 | `40 53 55 41 56 48 81 EC 80 00 00 00 BA 01 00 00 00 48 8B D9`（唯一） |
 | `Unit::Placement::Set` | `0x3B11B0` | 符号名 | `40 55 57 41 54 41 55 48 8D AC 24 48 FF FF FF 48 81 EC B8 01 00 00`（唯一） |

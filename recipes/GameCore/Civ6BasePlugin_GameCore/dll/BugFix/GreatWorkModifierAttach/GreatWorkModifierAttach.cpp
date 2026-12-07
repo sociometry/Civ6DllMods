@@ -78,9 +78,7 @@ namespace {
 //   GreatWorkTypes __thiscall (Buildings*, GreatPersonIndividualTypes, PlotCoord, BuildingTypes*)
 //   rcx = Buildings*，edx = individualType，r8 = PlotCoord（8 字节打包），r9 = BuildingTypes*
 //   返回：放进去的 GreatWorkTypes；-1 = 没找到能放的槽。
-constexpr HookInfo kTargetAddToBuilding = HookName(
-	"GameCore::City::Buildings::AddGreatWorkToBuilding",
-	nullptr);   // 该序言在库里有两处命中（0x109890 与 0x2ECB00），不能做 AOB 兜底
+constexpr HookInfo kTargetAddToBuilding = HookName("GameCore::City::Buildings::AddGreatWorkToBuilding");   // 该序言在库里有两处命中（0x109890 与 0x2ECB00），不能做 AOB 兜底（已废弃：函数定位由 loader 匹配完成）
 
 // ProtoSignal<void(City::Instance const*, GreatWorkTypes)>::Dispatch（RVA 0xDA700）
 //
@@ -92,16 +90,17 @@ constexpr HookInfo kTargetAddToBuilding = HookName(
 // 因此这里按 (signal, city, greatWorkType) 调用，与实际发射点逐字节一致。
 //
 // AOB 同样因 ICF 有两处命中，只走符号名。
-constexpr HookInfo kTargetDispatch = HookName(
-	"?Dispatch@?$ProtoSignal@$$A6AXW4PlayerTypes@GameCore@@PEBVInstance@City@2@@Z"
+constexpr HookInfo kTargetDispatch = HookName("?Dispatch@?$ProtoSignal@$$A6AXW4PlayerTypes@GameCore@@PEBVInstance@City@2@@Z"
 	"U?$CollectorDefault@X@SignalBase@Message@2@@SignalBase@Message@GameCore@@QEAAX"
-	"W4PlayerTypes@4@PEBVInstance@City@4@@Z",
-	nullptr);
+	"W4PlayerTypes@4@PEBVInstance@City@4@@Z");
 
-// GameCore::Game::Instance::Edit()（RVA 0x951550）—— 返回 ms_pkCurrentGame
-constexpr HookInfo kTargetGameEdit = HookName(
-	"GameCore::Game::Instance::Edit",
-	"48 8B 05 ?? ?? ?? ?? C3");
+// GameCore::Game::Instance::Edit()（RVA 0x951580）—— 返回 ms_pkCurrentGame
+//
+// AOB 必须把后面的 14 字节 CC 填充也写进特征码：
+// 只写 "48 8B 05 ?? ?? ?? ?? C3" 在映像里有 29 处同形（任何
+// "mov rax,[rip+x]; ret" 的 getter 都长这样），兜底会随机落到 0xA200 之类的地方。
+// 加上 CC 填充和紧随其后的 48 8D 05 之后唯一。
+constexpr HookInfo kTargetGameEdit = HookName("GameCore::Game::Instance::Edit");
 
 // ---------------------------------------------------------------------------
 // 偏移（IDA 实证）

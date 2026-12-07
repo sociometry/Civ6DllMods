@@ -81,7 +81,46 @@ INSERT OR IGNORE INTO Modifiers (ModifierId, ModifierType, RunOnce, Permanent) V
 
 INSERT OR IGNORE INTO ModifierArguments (ModifierId, Name, Value) VALUES
 ('MODIFIER_TEST_FARM_PROPERTY', 'Key', 'EXAMPLE_PROPERTY'),
-('MODIFIER_TEST_FARM_PROPERTY', 'Amount', '2');
 
-INSERT OR IGNORE INTO ImprovementModifiers (ImprovementType, ModifierId) VALUES
-('IMPROVEMENT_FARM', 'MODIFIER_TEST_FARM_PROPERTY');
+--------------------------------------------------------------------------
+-- C. 自建 Create 的验收桩（docs/HANDOFF_RequirementTemplate.md 第十一节）
+--
+--   开局没有城市，所以判定物必须是玩家级的每回合收益变化
+--   （MODIFIER_PLAYER_ADJUST_YIELD_CHANGE，原版拿它做建城前的 SCIENCE/CULTURE_PRESETTLEMENT）：
+--     ALWAYS_MET      → 金币 +100/回合，顶栏收入与国库每回合可见地涨
+--     ALWAYS_NOT_MET  → 文化 +100/回合，阴性对照，不该出现
+--------------------------------------------------------------------------
+INSERT OR IGNORE INTO Types (Type, Kind) VALUES
+('REQUIREMENT_SMOKE_ALWAYS_MET', 'KIND_REQUIREMENT'),
+('REQUIREMENT_SMOKE_ALWAYS_NOT_MET', 'KIND_REQUIREMENT');
+
+INSERT OR IGNORE INTO Requirements (RequirementId, RequirementType) VALUES
+('REQ_SMOKE_ALWAYS_MET', 'REQUIREMENT_SMOKE_ALWAYS_MET'),
+('REQ_SMOKE_ALWAYS_NOT_MET', 'REQUIREMENT_SMOKE_ALWAYS_NOT_MET');
+
+-- 两个 requirement 共用同一份 C++ 回调，差异只在这条参数：Met=0 就是阴性对照。
+INSERT OR IGNORE INTO RequirementArguments (RequirementId, Name, Value) VALUES
+('REQ_SMOKE_ALWAYS_MET', 'Met', '1'),
+('REQ_SMOKE_ALWAYS_NOT_MET', 'Met', '0');
+
+INSERT OR IGNORE INTO RequirementSets (RequirementSetId, RequirementSetType) VALUES
+('REQSET_SMOKE_ALWAYS_MET', 'REQUIREMENTSET_TEST_ALL'),
+('REQSET_SMOKE_ALWAYS_NOT_MET', 'REQUIREMENTSET_TEST_ALL');
+
+INSERT OR IGNORE INTO RequirementSetRequirements (RequirementSetId, RequirementId) VALUES
+('REQSET_SMOKE_ALWAYS_MET', 'REQ_SMOKE_ALWAYS_MET'),
+('REQSET_SMOKE_ALWAYS_NOT_MET', 'REQ_SMOKE_ALWAYS_NOT_MET');
+
+INSERT OR IGNORE INTO TraitModifiers (TraitType, ModifierId) VALUES
+('TRAIT_LEADER_MAJOR_CIV', 'MODIFIER_SMOKE_ALWAYS_MET_GOLD'),
+('TRAIT_LEADER_MAJOR_CIV', 'MODIFIER_SMOKE_ALWAYS_NOT_MET_CULTURE');
+
+INSERT OR IGNORE INTO Modifiers (ModifierId, ModifierType, RunOnce, Permanent, NewOnly, OwnerRequirementSetId, SubjectRequirementSetId) VALUES
+('MODIFIER_SMOKE_ALWAYS_MET_GOLD', 'MODIFIER_PLAYER_ADJUST_YIELD_CHANGE', 0, 0, 0, 'REQSET_SMOKE_ALWAYS_MET', NULL),
+('MODIFIER_SMOKE_ALWAYS_NOT_MET_CULTURE', 'MODIFIER_PLAYER_ADJUST_YIELD_CHANGE', 0, 0, 0, 'REQSET_SMOKE_ALWAYS_NOT_MET', NULL);
+
+INSERT OR IGNORE INTO ModifierArguments (ModifierId, Name, Value) VALUES
+('MODIFIER_SMOKE_ALWAYS_MET_GOLD', 'YieldType', 'YIELD_GOLD'),
+('MODIFIER_SMOKE_ALWAYS_MET_GOLD', 'Amount', '100'),
+('MODIFIER_SMOKE_ALWAYS_NOT_MET_CULTURE', 'YieldType', 'YIELD_CULTURE'),
+('MODIFIER_SMOKE_ALWAYS_NOT_MET_CULTURE', 'Amount', '100');

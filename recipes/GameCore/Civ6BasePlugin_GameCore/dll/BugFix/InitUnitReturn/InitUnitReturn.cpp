@@ -4,13 +4,13 @@
 // ---------------------------------------------------------------------------
 // 反编译原文（GameCore_XP2_FinalRelease.dll，IDA）
 // ---------------------------------------------------------------------------
-//   GameCore::Lua::IUnitManager::lInitUnit（RVA 0x701480）尾部：
+//   GameCore::Lua::IUnitManager::lInitUnit（RVA 0x7014c0）尾部：
 //       GameCore::Message::SignalBase::ProtoSignal<...>::Dispatch(...);
 //       GameCore::Lua::ScopedInstance<GameCore::Lua::IUnit,GameCore::Unit::Instance>
 //           ::Push(lua_State, value: v12);
 //       return 1;
 //
-//   GameCore::Lua::IUnitManager::lInitUnitValidAdjacentHex（RVA 0x7015C0）尾部：
+//   GameCore::Lua::IUnitManager::lInitUnitValidAdjacentHex（RVA 0x701600）尾部：
 //       172681733  mov rcx, rbx          ; Unit::Instance*
 //       172681736  call Unit::Placement::Set
 //       17268173b  mov rcx, cs:ms_pkCurrentGame
@@ -24,13 +24,13 @@
 // ---------------------------------------------------------------------------
 // 做法（两段钩子）
 // ---------------------------------------------------------------------------
-//   Hook A：lInitUnitValidAdjacentHex（RVA 0x7015C0，序言唯一）
+//   Hook A：lInitUnitValidAdjacentHex（RVA 0x701600，序言唯一）
 //     入口：记下 Lua 状态 L、记下当前栈顶，置 inCall = true
 //     出口：inCall = false
 //           若 inCall 期间没有发生任何 Push（栈顶没变），且原函数返回 1，
 //           说明本次真的没压值 —— 用 Hook B 截到的 unit 补一次 Push。
 //
-//   Hook B：GameCore::Unit::Placement::Set（RVA 0x3B11B0，序言唯一）
+//   Hook B：GameCore::Unit::Placement::Set（RVA 0x3B0A70，序言唯一）
 //     static 函数，签名 (Unit::Instance*, PlotCoord const&, uint, uint)。
 //     rcx 就是那个单位实例。inCall 为真时把它存进 pendingUnit。
 //
@@ -62,25 +62,19 @@ namespace {
 // 目标
 // ---------------------------------------------------------------------------
 
-// lInitUnitValidAdjacentHex（RVA 0x7015C0）
+// lInitUnitValidAdjacentHex（RVA 0x701600）
 //   int __fastcall (lua_State* L)   —— 只取 1 个参数，返回压栈的返回值个数
-constexpr HookInfo kTargetLuaInitUnitAdj = HookName(
-	"GameCore::Lua::IUnitManager::lInitUnitValidAdjacentHex",
-	"40 53 55 41 56 48 81 EC 80 00 00 00 BA 01 00 00 00 48 8B D9");
+constexpr HookInfo kTargetLuaInitUnitAdj = HookName("GameCore::Lua::IUnitManager::lInitUnitValidAdjacentHex");
 
-// Unit::Placement::Set（RVA 0x3B11B0）
+// Unit::Placement::Set（RVA 0x3B0A70）
 //   PLACEMENT_RESULT __fastcall (Unit::Instance*, PlotCoord const&, uint, uint)
-constexpr HookInfo kTargetPlacementSet = HookName(
-	"GameCore::Unit::Placement::Set",
-	"40 55 57 41 54 41 55 48 8D AC 24 48 FF FF FF 48 81 EC B8 01 00 00");
+constexpr HookInfo kTargetPlacementSet = HookName("GameCore::Unit::Placement::Set");
 
 // ScopedInstance<IUnit, Unit::Instance>::Push（RVA 0x1EFF0）
 //   static void __fastcall (lua_State*, Unit::Instance*)
 // 该序言在库里多处命中（模板实例），因此只走符号名。
-constexpr HookInfo kTargetUnitPush = HookName(
-	"?Push@?$ScopedInstance@VIUnit@Lua@GameCore@@VInstance@Unit@3@@Lua@GameCore@@"
-	"SAXPEAUlua_State@@PEAVInstance@Unit@3@@Z",
-	nullptr);
+constexpr HookInfo kTargetUnitPush = HookName("?Push@?$ScopedInstance@VIUnit@Lua@GameCore@@VInstance@Unit@3@@Lua@GameCore@@"
+	"SAXPEAUlua_State@@PEAVInstance@Unit@3@@Z");
 
 // ---------------------------------------------------------------------------
 // 函数指针

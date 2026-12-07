@@ -189,7 +189,7 @@ Template 的 ABI 只跟形参的寄存器和个数有关，与具体类型无关
 
 ## 目标
 
-| 目标 | RVA | 取址方式 | AOB 兜底 |
+| 目标 | RVA | 取址方式 | AOB 兜底（历史记录，函数已不再需要） |
 | --- | --- | --- | --- |
 | `City::Buildings::AddGreatWorkToBuilding` | `0x109890` | 符号名 | 无（该序言库里有 2 处命中） |
 | `ProtoSignal<...>::Dispatch` | `0xDA700` | 符号名 | 无（ICF，AOB 有 2 处命中） |
