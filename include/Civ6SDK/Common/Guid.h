@@ -48,7 +48,13 @@
 namespace Civ6SDK {
 
 // Types::guid_t 是 16 字节：{uint32, uint16, uint16, uint8[8]}
-struct Guid {
+//
+// 【必须 16 字节对齐】Loader 的 EffectRegistry 校验 subjects[i].guid 的对齐：
+// guid_t 在引擎里按 16 字节对齐，QI 比较可能走 SSE；未对齐会直接被拒，
+// 表现为"RegisterModifierEffect failed"，效果注册不上。实测报错：
+//   EffectRegistry: EFFECT_ADJUST_PLOT_PROPERTY subjects[0].guid ... not 16-byte aligned
+// 加在结构体上而不是逐个常量上：118 个常量，漏一个就少一个能用的 Effect。
+struct alignas(16) Guid {
     std::uint32_t data1;
     std::uint16_t data2;
     std::uint16_t data3;
@@ -61,6 +67,7 @@ struct Guid {
     bool operator!=(const Guid& o) const noexcept { return !(*this == o); }
 };
 static_assert(sizeof(Guid) == 16, "guid_t 必须是 16 字节");
+static_assert(alignof(Guid) == 16, "guid_t 必须 16 字节对齐（Loader 的 EffectRegistry 依赖它）");
 
 namespace Guids {
 
