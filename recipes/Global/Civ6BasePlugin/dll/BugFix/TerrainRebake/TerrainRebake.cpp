@@ -4145,7 +4145,8 @@ constexpr HookInfoExe kTargetSetupTerrainStyle = {
 	HookRva(0x626090) };
 constexpr HookInfoExe kTargetGenElemSet = {
 	HookName("Synthesis::Structure::GenerateElementSetStructure"),
-	HookRva(0xC524A0) };SetStructure
+	HookRva(0xC524A0) };
+
 // "Standard Hills" pass（job 名 "HillsPassJob"，vtable 0xFFD508）：
 //   slot1 = Initialize 0xC324F0，slot4 = Build 0xC2A620。
 //   两个 RVA 均经 rva_to_symbol -dx11 核验（vtable_xrefs [0xFFD508:0x8] / [0xFFD508:0x20]），
@@ -4522,8 +4523,7 @@ void TerrainRebake_Init(HookAPI* api) {
 				api->Log("[TerrainRebake] HillsExec hook REJECTED at %p (overlap/lease)", heTarget);
 			}
 		} else {
-			api->Log("[TerrainRebake] HillsExec RVA 0x%X unresolved - capture disabled",
-				static_cast<unsigned>(kRvaHillsExec));
+			api->Log("%s", "[TerrainRebake] HillsExec unresolved - capture disabled");
 		}
 	}
 	void* cvbTarget = ResolveExeFn(api, kTargetCreateVB, "CreateVB");
