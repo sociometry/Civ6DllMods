@@ -88,7 +88,15 @@ extern "C" __declspec(dllexport) int OnLoad(HookContext* ctx) {
 	GreatWorkModifierAttach_Init(api);
 	InitUnitReturn_Init(api);
 	UnitDamageCap_Init(api);
-	TerrainTypeRefresh_Init(api);
+	// TerrainTypeRefresh 与 Global 侧的 TerrainRebake 是一对：前者补发地形状态事件让
+	// 引擎重建 3D 地形，后者负责把重建结果对上目标格。两边必须同时开、同时关。
+	//
+	// 现在 Global 侧的 TerrainRebake_Init 已注释（那边 resolveFn 的 RVA 在 DX12 下
+	// 落在别的函数中段），这边也必须一起停：只留补发事件会在没有配套处理的情况下
+	// 触发整块地形重建，崩溃栈正好落在 Synthesis::Allocator::LocalAlloc 的 1MB 分配上。
+	//
+	// 恢复时两处一并放开。
+	// TerrainTypeRefresh_Init(api);
 	PeaceOnElimination_Init(api);
 
 	// ---- NewFeature / LuaAPI ----
@@ -119,7 +127,7 @@ extern "C" __declspec(dllexport) void OnUnload() {
 	GreatWorkModifierAttach_Shutdown();
 	InitUnitReturn_Shutdown();
 	UnitDamageCap_Shutdown();
-	TerrainTypeRefresh_Shutdown();
+	// TerrainTypeRefresh_Shutdown();   // 与上面的 _Init 一同停用
 	PeaceOnElimination_Shutdown();
 	GreatWorkAPI_Shutdown();
 	ModifierManagerAPI_Shutdown();
