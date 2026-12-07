@@ -797,11 +797,13 @@ static HexWeightsFn g_hexWeights = nullptr;
 //      （pData 为 null 时 CreateVBAtHandle 不会设成 IMMUTABLE），
 //      再用 LockAndFillStaticVB(handle, 新数据) 填进去，替换 CellRenderData 的 handle；
 //   2) 或者在 hook 里直接把 pData 换成 nullptr 建 DEFAULT buffer，再自己填。
-// DX12 侧 CreateVB 的 AOB 命中 2 处（不唯一），无法可靠定位 → DX12 填 0，
-// 该 hook 在 DX12 下不启用（顶点捕获缺失，相关功能降级）。DX11 用符号名。
+// DX12 侧 0x945CF0（IDA 结构匹配确认）：
+//   与 CreateIB 共用同一 prologue 与同一个 AddResource 实例，唯一差别是 lea 指向的
+//   ResourceList 全局。按 DX11 的双向序（函数地址 VB>IB、全局地址 VB>IB）对应：
+//   函数 0x945CF0 > 0x944CA0、全局 0xF2B60C0 > 0x6C73040 → 0x945CF0 即 CreateVB。
 constexpr HookInfoExe kTargetCreateVB = {
 	HookName("Graphics::Renderer::CreateVB"),
-	HookRva(0) };
+	HookRva(0x945CF0) };
 
 typedef unsigned short(__fastcall* CreateVBFn)(
 	unsigned eType, unsigned format, unsigned nVertices, const void* pData,
@@ -1115,10 +1117,10 @@ unsigned short __fastcall Detour_CreateVB(
 //   每项 8 字节 { u32 triCount, u32 startIndex }，共 55 项
 // startIndex 是 IB 内的索引偏移，索引值是顶点下标。
 // 有了 (IB, 顶点) 就能把「某个 cell 用到的顶点」精确圈出来。
-// 同 CreateVB：DX12 的 AOB 命中 2 处，DX12 下不启用。
+// DX12 侧 0x944CA0，判别依据同 CreateVB（全局 0x6C73040 更小 → 对应 IB）。
 constexpr HookInfoExe kTargetCreateIB = {
 	HookName("Graphics::Renderer::CreateIB"),
-	HookRva(0) };
+	HookRva(0x944CA0) };
 
 typedef unsigned short(__fastcall* CreateIBFn)(
 	unsigned eType, unsigned eFormat, unsigned nIndices, const void* pData,
@@ -3861,12 +3863,14 @@ static __int64 __fastcall Detour_ElemBuild(__int64 self, __int64 a2, __int64 a3,
 //
 // 只读：原函数先跑完再抄结果；只取前 kHillsExecDumpMax 个块，其余直通。
 // ---------------------------------------------------------------------------
-// DX12 的 AOB 命中 0 处 → DX12 下不启用。
+// DX12 侧 0xC3CA40：IDA(ida-6328) 确认是函数起点、size=0xE08，与 DX11 的
+// sub_140C2E2D0 完全一致（函数体被重排，字节模式搜不到，但函数本身在）。
 constexpr HookInfoExe kTargetHillsExec = {
 	HookName("sub_140C2E2D0"),
-	HookRva(0) };
+	HookRva(0xC3CA40) };
 typedef __int64(__fastcall* HillsExecFn)(void*, unsigned);
 static HillsExecFn g_origHillsExec = nullptr;
+
 static volatile long g_hillsExecSeq = 0;
 
 // 记录世界↔hex 矩阵（全局一份，首次见到就存；后续块只做一致性抽查）。
@@ -4147,9 +4151,10 @@ constexpr HookInfoExe kTargetGenElemSet = {
 //   两个 RVA 均经 rva_to_symbol -dx11 核验（vtable_xrefs [0xFFD508:0x8] / [0xFFD508:0x20]），
 //   并与 IDA ida-21004 的 vtable 槽位逐字对照。函数无符号名（sub_），只作 RVA 兜底。
 //   注意：SetupMapPasses 起点 0x625E00 在 symdb 中 not found，不可用于 hook。
+// DX12 侧 0xC3A810：DX11 前 32 字节在 DX12 唯一命中。
 constexpr HookInfoExe kTargetElemBuild = {
 	HookName("Synthesis::Map::TerrainElementPass::Build"),
-	HookRva(0) };   // DX12 的 AOB 命中 0 处，DX12 下不启用
+	HookRva(0xC3A810) };
 constexpr HookInfoExe kTargetHillsInit = {
 	HookName("Synthesis::Map::TerrainElementPass::Initialize"),
 	HookRva(0xC42370) };   // 与 kTargetElemInit 同一函数（Initialize）
@@ -4319,19 +4324,41 @@ void TerrainRebake_Init(HookAPI* api) {
 		g_exeBase = imageInfo.base;
 	}
 
+	// -----------------------------------------------------------------------
+	// 前置完整性检查：**装任何钩子之前**确认核心目标全部可解析
+	// -----------------------------------------------------------------------
+	// 为什么必须前置：HookAPI 没有提供"摘掉已装 detour"的入口（Loader 在插件卸载时
+	// 按 owner 统一处理），所以一旦装了一半再想回滚是做不到的。半装状态下有些格被
+	// 改了、有些没改，比完全不启用更难排查。
+	//
+	// 核心项：GetCellRenderData（唯一入口）+ CreateVB + CreateIB（顶点/索引副本来源）。
+	// 这三项任何一项拿不到，重建路径就必然走不通。
+	{
+		void* const probeCrd = ResolveExeFn(api, kTargetGetCellRenderData, "GetCellRenderData");
+		void* const probeCvb = ResolveExeFn(api, kTargetCreateVB, "CreateVB");
+		void* const probeCib = ResolveExeFn(api, kTargetCreateIB, "CreateIB");
+		if (!probeCrd || !probeCvb || !probeCib) {
+			api->Log("[TerrainRebake] 核心目标不全（gCRD=%p createVB=%p createIB=%p）——"
+				"整个模块不启用，避免装一半后无法回滚",
+				probeCrd, probeCvb, probeCib);
+			g_api = nullptr;
+			return;
+		}
+	}
+
 	void* gcrdTarget = ResolveExeFn(api, kTargetGetCellRenderData, "GetCellRenderData");
 	void* gcrdOriginal = nullptr;
 	if (gcrdTarget && api->InstallHook(gcrdTarget,
 			reinterpret_cast<void*>(&Detour_GetCellRenderData), &gcrdOriginal)) {
 		g_origGetCellRenderData = reinterpret_cast<GetCellRenderDataFn>(gcrdOriginal);
-	}
+		}
 	// 拦 ProcessUpdates：用来把目标格塞进「这一帧要重画」的列表。
 	void* puTarget = ResolveExeFn(api, kTargetProcessUpdates, "ProcessUpdates");
 	void* puOriginal = nullptr;
 	if (puTarget && api->InstallHook(puTarget,
 			reinterpret_cast<void*>(&Detour_ProcessUpdates), &puOriginal)) {
 		g_origProcessUpdates = reinterpret_cast<ProcessUpdatesFn>(puOriginal);
-	}
+		}
 	g_getCellRenderData = g_origGetCellRenderData;
 	g_rebakeCache = reinterpret_cast<RebakeCacheFn>(
 		ResolveExeFn(api, kTargetRebakeCache, "RebakeCache"));
@@ -4416,7 +4443,7 @@ void TerrainRebake_Init(HookAPI* api) {
 			g_origVertexWriter = reinterpret_cast<VertexWriterFn>(vwOriginal);
 			if (api->IsDebugLogEnabled()) {
 				api->Log("[TerrainRebake] VertexWriter hooked at %p", vwTarget);
-			}
+		}
 		} else if (api->IsDebugLogEnabled()) {
 			api->Log("%s", "[TerrainRebake] VertexWriter hook FAILED (overlap?)");
 		}
@@ -4504,27 +4531,26 @@ void TerrainRebake_Init(HookAPI* api) {
 	if (cvbTarget && api->InstallHook(cvbTarget,
 			reinterpret_cast<void*>(&Detour_CreateVB), &cvbOriginal)) {
 		g_origCreateVB = reinterpret_cast<CreateVBFn>(cvbOriginal);
-	}
+		}
 	void* cibTarget = ResolveExeFn(api, kTargetCreateIB, "CreateIB");
 	void* cibOriginal = nullptr;
 	if (cibTarget && api->InstallHook(cibTarget,
 			reinterpret_cast<void*>(&Detour_CreateIB), &cibOriginal)) {
 		g_origCreateIB = reinterpret_cast<CreateIBFn>(cibOriginal);
-	}
+		}
 
-	if (g_getCellRenderData) {
-		api->Log("[TerrainRebake] ready (height edit + cell refit); listening for %s "
-			"[gCRD=%p bakeUpdate=%p processUpdates=%p base=%p]",
-			kTopicTerrainRefresh,
-			reinterpret_cast<void*>(g_getCellRenderData),
-			reinterpret_cast<void*>(g_terrainBakeUpdate),
-			reinterpret_cast<void*>(g_origProcessUpdates),
-			reinterpret_cast<void*>(g_exeBase));
-	} else {
-		api->Log("%s", "[TerrainRebake] GetCellRenderData unresolved - module disabled");
-	}
+	api->Log("[TerrainRebake] ready (height edit + cell refit); listening for %s "
+		"[gCRD=%p bakeUpdate=%p processUpdates=%p base=%p]",
+		kTopicTerrainRefresh,
+		reinterpret_cast<void*>(g_getCellRenderData),
+		reinterpret_cast<void*>(g_terrainBakeUpdate),
+		reinterpret_cast<void*>(g_origProcessUpdates),
+		reinterpret_cast<void*>(g_exeBase));
 }
 
+// 注意：这里**不摘 detour**，因为 HookAPI 没有提供这个入口 —— Loader 在插件卸载时
+// 按 owner 统一处理（PluginRegistry 的 RemovePluginHooks）。所以"装到一半再回滚"
+// 这条路走不通，完整性必须在**安装之前**判掉：见 Init 开头的前置解析。
 void TerrainRebake_Shutdown() {
 	g_origHillsInit = nullptr;
 	g_origHillsExec = nullptr;
