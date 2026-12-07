@@ -11,10 +11,11 @@ _tmp/
 *.VC.opendb
 
 # Build outputs
-[Dd]ebug/
-[Rr]elease/
-[xX]64/
-[xX]86/
+# 注意：x64/x86 必须锚定到仓库根，否则会把 asmjit 的 include/asmjit/x86/ 一并忽略掉。
+/[Dd]ebug/
+/[Rr]elease/
+/[xX]64/
+/[xX]86/
 *.obj
 *.pdb
 *.ilk
