@@ -49,6 +49,12 @@ constexpr HookInfo kTargetUnitGetInstance = HookName(
 constexpr HookInfo kTargetStringAssign = HookName(
 	"?assign@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV12@PEBD_K@Z");
 
+// std::string::~basic_string —— 用于析构 AttachCore 里就地构造的 idString。
+// GameCore RVA 0xE9DE0（rva_to_symbol 反查 + IDA 反汇编核对：
+//   push rbx / sub rsp,20h / mov rax,[rcx+18h] / cmp rax,10h ...）
+constexpr HookInfo kTargetStringDestroy = HookName(
+	"??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAA@XZ");
+
 // MakeObject 按 owner 类型重载；整份映像里只有这四个（Plot/Building/Team/GreatWork 等都没有）。
 constexpr HookInfo kTargetMakeObjectUnit = HookName(
 	"?MakeObject@GameEffects@@YA?AV?$shared_ptr@VIModifierObject@GameEffects@@@std@@PEBVInstance@Unit@GameCore@@@Z");
@@ -86,6 +92,11 @@ constexpr HookInfo kTargetAttachModifier = HookName("?AttachModifier@ModifierSys
 
 constexpr HookInfo kTargetClearModifier = HookName("?ClearModifier@ModifierSystem@GameEffects@@QEAA_NH@Z");
 
+// CRT 的 _aligned_free —— 用于归还 GetModifiersOwnedBy 返回的 vector 缓冲区。
+// GameCore RVA 0x990950（IDA 反汇编 vector::_Reallocate 确认：分配走 operator_new、
+// 释放走 _aligned_free；所以这里也必须用 _aligned_free，不能用本进程的 free()）。
+constexpr HookInfo kTargetAlignedFree = HookName("_aligned_free");
+
 constexpr HookInfo kTargetGameEdit = HookName("GameCore::Game::Instance::Edit");
 
 constexpr HookInfo kTargetEditGameEffects = HookName("GameCore::Game::Instance::EditGameEffects");
@@ -99,11 +110,15 @@ constexpr HookInfo kTargetHandleGet = HookName("GameCore::AI::Control::Handle::g
 constexpr uint8_t kSigScopedInstance[8] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C };
 constexpr uint8_t kSigPlayerGetInstance[8] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74 };
 constexpr uint8_t kSigStringAssign[8]    = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74 };
+constexpr uint8_t kSigStringDestroy[8]   = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B };
 constexpr uint8_t kSigMakeObject[8]      = { 0x48, 0x89, 0x6C, 0x24, 0x18, 0x57, 0x48, 0x81 };
 constexpr uint8_t kSigMakeObjectDistrict[8] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x33, 0xC0 };
 constexpr uint8_t kSigAttach[8]          = { 0x40, 0x53, 0x57, 0x41, 0x54, 0x41, 0x57, 0x48 };
 constexpr uint8_t kSigClear[8]           = { 0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8D, 0x49, 0x60 };
 constexpr uint8_t kSigGetModifiersOwnedBy[8] = { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x41, 0x56 };
+// _aligned_free 是 7 字节 IAT thunk：48 FF 25 <disp32> / CC
+// （IDA 实测 0x180990950: jmp cs:__imp__aligned_free）
+constexpr uint8_t kSigAlignedFree[8]     = { 0x48, 0xFF, 0x25, 0, 0, 0, 0, 0xCC };
 constexpr uint8_t kSigGetModifierOwnedByCount[8] = { 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83 };
 // 序言校验已移除（入口可能被其它插件改写，比对会误判）。
 // Game::Edit 只靠符号名解析。详见 Common/GameCoreResolve.h 顶部说明。
@@ -172,7 +187,11 @@ typedef void  (__fastcall* GetModifiersOwnedByFn)(void* system, void* outVector1
 typedef int   (__fastcall* GetModifierOwnedByCountFn)(void* system, const void* idStdString,
 	const void* ownerShared16);
 
+typedef void  (__fastcall* StringDestroyFn)(void* stdString);
+typedef void  (__fastcall* AlignedFreeFn)(void* p);
 StringAssignFn      g_stringAssign = nullptr;
+StringDestroyFn     g_stringDestroy = nullptr;   // std::string::~basic_string，用于释放就地构造的 ID 串
+AlignedFreeFn       g_alignedFree = nullptr;     // CRT _aligned_free，归还 GetModifiersOwnedBy 的 vector 缓冲
 AttachModifierFn    g_attachModifier = nullptr;
 ClearModifierFn     g_clearModifier = nullptr;
 GameEditFn          g_gameEdit = nullptr;
@@ -252,6 +271,13 @@ int AttachCore(void* unitInstance, const char* modifierId, size_t idLen) {
 		g_api->Log("[ModifierManager] attach failed: unit=%p id=%s status=%d",
 			unitInstance, modifierId, result.status);
 	}
+
+	// 释放本函数自己持有的两份资源（与 result.control 同理，都是"传递用的临时物"）：
+	//   owner[1]   : makeObject 给的 shared_ptr 控制块，强引用 +1，不释放则包装对象永不析构；
+	//   idString   : 就地构造的 std::string，ID 超过 15 字节（MODIFIER_... 几乎必然）会堆分配。
+	// 同文件的 lDetachModifierByID / lGetCount 都是这么做的。
+	SharedPtrRelease(reinterpret_cast<void*>(owner[1]));
+	if (g_stringDestroy) g_stringDestroy(idString);
 	return index;
 }
 
@@ -363,11 +389,23 @@ std::vector<OwnedModifier> FindOwnedBy(void* system, const void* ownerShared16,
 			}
 		}
 	}
-	// 释放 owned 里的引用
+	// 释放 vector 的内容与缓冲区。
+	//
+	// 这里必须做两件事，少一件都会泄漏：
+	//   1) 每个元素是一个 shared_ptr，要释放它持有的引用；
+	//   2) vector 的底层数组本身要归还 —— 它是裸 aligned 分配（GameCore 的
+	//      vector::_Reallocate 里是 operator_new/aligned 分配 + _aligned_free 释放），
+	//      不是本插件的堆，所以必须调 GameCore 的 _aligned_free，
+	//      用本进程的 free()/delete 会破坏引擎堆。
 	if (begin) {
 		for (char* p = begin; p < end; p += 16) {
 			void* control = *reinterpret_cast<void**>(p + 8);
 			SharedPtrRelease(control);
+		}
+		if (g_alignedFree) {
+			g_alignedFree(begin);
+		} else if (g_api) {
+			g_api->Log("%s", "[ModifierManager] _aligned_free 未解析，vector 缓冲区泄漏");
 		}
 	}
 	return result;
@@ -572,6 +610,17 @@ void ModifierManagerAPI_Init(HookAPI* api) {
 	g_stringAssign = gc::ResolveVerified<StringAssignFn>(api, kHookImageGameCoreXP2,
 		kTargetStringAssign, kSigStringAssign, sizeof(kSigStringAssign),
 		"ModifierManager/string::assign");
+	// std::string 的析构：idString[4] 是我们用 raw 内存就地构造的 std::string
+	// （16B SSO 缓冲 + size + capacity），超过 15 字节的 ID 会堆分配，
+	// 必须显式析构，否则每次 attach 泄漏一个堆块。
+	g_stringDestroy = gc::ResolveVerified<StringDestroyFn>(api, kHookImageGameCoreXP2,
+		kTargetStringDestroy, kSigStringDestroy, sizeof(kSigStringDestroy),
+		"ModifierManager/string::~basic_string");
+	// GetModifiersOwnedBy 返回的 vector 用 _aligned_free 归还（见下方 FindOwnedBy）。
+	// 必须用 GameCore 自己的 CRT：本插件是 /MT 静态 CRT，free() 对不上引擎的堆。
+	g_alignedFree = gc::ResolveVerified<AlignedFreeFn>(api, kHookImageGameCoreXP2,
+		kTargetAlignedFree, kSigAlignedFree, sizeof(kSigAlignedFree),
+		"ModifierManager/_aligned_free");
 
 	// 四种 owner 的 Lua 取实例入口
 	g_ownerUnit.getInstance = gc::ResolveVerified<GetInstanceFn>(api, kHookImageGameCoreXP2,
@@ -633,6 +682,8 @@ void ModifierManagerAPI_Init(HookAPI* api) {
 
 void ModifierManagerAPI_Shutdown() {
 	g_stringAssign = nullptr;
+	g_stringDestroy = nullptr;
+	g_alignedFree = nullptr;
 	g_attachModifier = nullptr;
 	g_clearModifier = nullptr;
 	g_gameEdit = nullptr;
