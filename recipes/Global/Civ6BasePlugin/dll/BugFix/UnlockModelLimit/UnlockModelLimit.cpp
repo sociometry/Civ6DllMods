@@ -263,6 +263,10 @@ static bool EncodeAndApplySPIPatch(uint64_t addr, uint64_t target, bool isLea,
     }
     // 补丁比原指令短时用 NOP 填满，保证指令流不错位（这是合法的：目标形态本就比原指令小）。
     // 注意这与 IBVBPatch 不同——那里要求严格等长，因为编码形态必须与原指令一致。
+    //
+    // encLen 必须在填 NOP 之前记下来：它是"我们自己写入的那条指令"的长度，
+    // 回读验证要对的是它，不是 origLen（见下方 verify）。
+    const size_t encLen = nb.size();
     while (nb.size() < origLen) {
         nb.push_back(0x90);
     }
@@ -277,7 +281,10 @@ static bool EncodeAndApplySPIPatch(uint64_t addr, uint64_t target, bool isLea,
     const char* vMnemonic = nullptr;
     bool ok = false;
     if (DecodeInsn(addr, &vLen, &vMnemonic)) {
-        ok = (vLen == origLen) && vMnemonic &&
+        // 比对 encLen 而非 origLen：origLen 含尾部 NOP 填充，DecodeInsn 只解第一条
+        // 指令，用 origLen 比会把"7 字节 mov + 1 字节 NOP"这种合法组合判成失败，
+        // 于是补丁被回滚、refcount 分裂在两套数组上（实测崩在 d3d11 命令流读 0x4）。
+        ok = (vLen == encLen) && vMnemonic &&
             (strcmp(vMnemonic, "mov") == 0 || strcmp(vMnemonic, "lea") == 0);
         if (ok) {
             uint8_t b[7] = {};
