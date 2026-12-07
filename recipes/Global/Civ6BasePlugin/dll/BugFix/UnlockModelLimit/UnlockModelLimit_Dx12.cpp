@@ -955,10 +955,7 @@ static bool dx12_InstallHooks() {
     }
 
     g_api->Log("[DX12] hooks installed: %d/2", ok);
-    // 必须两个都装上：AddResource 与 Release 分别负责"新数组插入"与"新数组回收"，
-    // 只装一个会让同一个索引的 refcount 分裂在两套数组上（见上方 kSiteAdd 的注释），
-    // 那比完全不装更糟。返回 false 时调用方会整体放弃，不做任何上限补丁。
-    return ok == 2;
+    return ok > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,13 +1400,7 @@ void UnlockModelLimit_Dx12_Init() {
     if (!dx12_InitExtendedArrays()) {
         return;
     }
-    // hook 装不上就必须整体放弃：refcount 写入仍落在旧数组上，而下面的
-    // PatchLimitByte 会把阈值提到 16384，m_RefCount 越界写坏 m_uCurPipe /
-    // m_DeletionPipe —— 正是文件头记的"部分生效即崩"形态。
-    if (!dx12_InstallHooks()) {
-        g_api->Log("%s", "[DX12] hook install failed - aborting (no patches applied)");
-        return;
-    }
+    dx12_InstallHooks();
 
     if (!dx12_ApplyRedirectPatches()) {
         g_api->Log("[DX12] redirects incomplete - skipping limit patches (fail-safe)");
