@@ -21,7 +21,8 @@ static constexpr bool kVerboseLog = false;
 #include <cstring>
 #include <algorithm>
 
-#include "TerrainRebake_Aobs.h"     // 每个函数目标的 AOB 兜底（已移除：定位已内化到 Loader 的 SymbolMatch）（主路径失效时用）
+// 函数目标全部改用 HookInfoExe（见下方 kTarget* 常量）：DX11 用符号名、
+// DX12 用实测 RVA。不再需要 AOB 表 —— 定位与跨版本对齐都在 Loader 里做。
 #include "TerrainHillsNoise.h"
 #include "TerrainElemWindow.h"        // 4 张真实锥形窗口（TER_Hills_Continental_Element 2048^2）
 
@@ -121,18 +122,35 @@ namespace {
 // ---------------------------------------------------------------------------
 // g_TerrainContext 是 .data 全局，只能用 kAob_TerrainContext 现算（见 Init）。
 // 不要写死 RVA：DX11 是 0x2306E20，DX12 是 0x233E4A0（差 226,944 字节）。
-constexpr uintptr_t kRvaRebakeCache    = 0x609FB0;    // 回退路径
+//
+// ---------------------------------------------------------------------------
+// 函数目标一律用 HookInfoExe（按当前进程是 DX11 还是 DX12 各给一份）
+// ---------------------------------------------------------------------------
+// DX11 与 DX12 是两个独立编译的 exe，同一函数在两边的 RVA 不同。插件若只写一份
+// DX11 的 RVA，在 DX12 上会被当成 DX12 自己的坐标解释（落在别的函数中段），
+// 不报错但装错位置。HookInfoExe 让 Loader 按变体选正确的那一份。
+//
+// DX12 侧这些函数没有可读符号名（符号库里只有 IDA 的 sub_140xxxxxx 自动名），
+// 但那也是合法符号名，ResolveByName 照样能解析 —— 所以两边都走符号解析，
+// 不需要 AOB 兜底。
+constexpr HookInfoExe kTargetRebakeCache = {
+	HookName("WorldView::TerrainContext::RebakeCache"),
+	HookRva(0x60B840) };
 
 // Terrain::Cell::Manager::GetCellRenderData(TFGXInt2)   exe RVA 0xC60200
 // 签名：void* (Cell::Manager* this, int64_t coord)   coord = x | (y << 32)
-constexpr uintptr_t kRvaGetCellRenderData = 0xC60200;
+constexpr HookInfoExe kTargetGetCellRenderData = {
+	HookName("Terrain::Cell::Manager::GetCellRenderData"),
+	HookRva(0xC6E6D0) };
 
 // WorldView::TerrainContext::TerrainBakeUpdate(float, unsigned)
 // so 符号：_ZN9WorldView14TerrainContext17TerrainBakeUpdateEfj
 // exe 入口 0x14060E7A0（RVA 0x60E7A0，size 0x500）。
 // 它内部会遍历格、调 GetCellRenderData、把脏格送去 BakeCell —— 正是「让改动上屏」的触发器。
 // 而 RebakeCache 只置 CellStateData |= 2，全引擎没有任何人消费那个位（这也是它一直没效果的原因）。
-constexpr uintptr_t kRvaTerrainBakeUpdate = 0x60E7A0;
+constexpr HookInfoExe kTargetTerrainBakeUpdate = {
+	HookName("WorldView::TerrainContext::TerrainBakeUpdate"),
+	HookRva(0x610300) };
 
 // WorldView::TerrainContext::ProcessUpdates(UpdateContext const*, UpdateCellData*, uint,
 //                                           GPUQueueType, uint)   exe RVA 0x609AA0, size 0x465
@@ -140,7 +158,9 @@ constexpr uintptr_t kRvaTerrainBakeUpdate = 0x60E7A0;
 // 它是唯一真正把「哪个格要重画」翻译成 GetCellRenderData + BakeCell 的地方。
 // TerrainBakeUpdate 和 RebakeCache 都不改这个列表，所以只改槽表不会上屏。
 // 注入办法：拦它，用真实的一项做模板、把坐标换成目标格，再用 count=1 调一次原函数。
-constexpr uintptr_t kRvaProcessUpdates = 0x609AA0;
+constexpr HookInfoExe kTargetProcessUpdates = {
+	HookName("WorldView::TerrainContext::ProcessUpdates"),
+	HookRva(0x60B330) };
 
 // Terrain::Cell::BakeCell(BaseRenderingData const*, ArrayWrapper<MaterialDesc const>,
 //                          BakeParams const&, BakeData const&, CommandStream*, SurfaceSet*, uint)
@@ -432,70 +452,19 @@ constexpr char kAob_VBList[] =
 // 对某些函数又会"校正到入口附近"（可读但偏移变），两种情况都不会报错。
 // 所以每个目标都配一条 AOB，主路径拿不到就扫特征码。
 // ---------------------------------------------------------------------------
-// 把 AOB 文本的前 n 个字节解析成"必配字节 + 通配掩码"，用于入口确认。
-// 只取开头 8 字节（够区分函数序言）；遇到 wildcard 位置就停（那之后无法逐字节比）。
-static bool AobHeadMatch(const uint8_t* at, const char* aob, size_t maxLen) {
-	if (!at || !aob || !*aob) return false;
-	size_t checked = 0;
-	const char* p = aob;
-	while (*p && checked < maxLen) {
-		while (*p == ' ' || *p == '|' || *p == '\t') ++p;
-		if (!*p) break;
-		if (p[0] == 'x' && p[1] == 'x') return true;   // 通配：确认到此为止
-		auto nib = [](char c) -> int {
-			if (c >= '0' && c <= '9') return c - '0';
-			if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-			if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-			return -1;
-		};
-		const int hi = nib(p[0]), lo = nib(p[1]);
-		if (hi < 0 || lo < 0) return true;             // 格式不认识：不做否定结论
-		if (at[checked] != static_cast<uint8_t>((hi << 4) | lo)) return false;
-		++checked;
-		p += 2;
+// 按当前进程的变体（DX11 / DX12）解析一个函数目标。
+//
+// 用 HookInfoExe 而不是单份 RVA：两个 exe 是独立编译的，同一函数 RVA 不同。
+// 传错变体的 RVA 不会报错 —— Loader 会把它当成本变体自己的坐标，落在别的函数中段。
+//
+// 解析失败返回 nullptr，调用方 fail-closed（该功能不启用）。
+inline void* ResolveExeFn(HookAPI* api, const HookInfoExe& target, const char* name) {
+	if (!api) return nullptr;
+	void* p = ResolveByHookInfoExe(api, target);
+	if (!p && api->IsDebugLogEnabled()) {
+		api->Log("[TerrainRebake] %s 解析失败（该变体的符号不可用）", name);
 	}
-	return true;
-}
-
-inline void* ResolveExeFn(HookAPI* api, HookImageId image, uintptr_t rva) {
-	if (!api || image == kHookImageInvalid) return nullptr;
-
-	const TerrainRebakeAob* entry = nullptr;
-	for (const auto& s : kTerrainRebakeAobs) {
-		if (s.rva == rva) { entry = &s; break; }
-	}
-
-	// 主路径：ResolveByRva 走 SymbolMatch 跨版本矫正。
-	// 但返回非空**不等于**它就是这个函数：Loader 在"头身份相同"时走恒等短路
-	// （CorrectRvaLocked 的 if (ctx.identical) return oldRva;），把旧 RVA 原样返回。
-	// 而 DX11 / DX12 的同一函数 RVA 并不相同（实测三个地形入口在 DX12 上分别落在
-	// 其它函数 +129 / +1425 / +7664 处），此时拿到的是"别的函数中段"这种可读地址。
-	// 所以先用该站点 AOB 的开头必配字节做入口确认，不符再走 AOB 兜底。
-	if (void* p = api->ResolveByRva(image, rva)) {
-		const bool hasAob = entry && entry->aob && *entry->aob;
-		if (!hasAob || AobHeadMatch(reinterpret_cast<const uint8_t*>(p), entry->aob, 8)) {
-			return p;
-		}
-		if (api->IsDebugLogEnabled()) {
-			api->Log("[TerrainRebake] RVA 0x%X 主路径返回 %p 但入口字节不符（变体布局不同），改走 AOB",
-				static_cast<unsigned>(rva), p);
-		}
-	}
-
-	for (const auto& s : kTerrainRebakeAobs) {
-		if (s.rva != rva) continue;
-		void* hit = nullptr;
-		if (s.aob && *s.aob) {
-			hit = api->ResolveByPattern(image, s.aob, kSectionText, 1);
-		}
-		if (!hit) return nullptr;
-		if (api->IsDebugLogEnabled()) {
-			api->Log("[TerrainRebake] RVA 0x%X 主路径不可用，AOB 定位到 %p (%s)",
-				static_cast<unsigned>(rva), hit, s.name);
-		}
-		return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hit) + s.delta);
-	}
-	return nullptr;
+	return p;
 }
 
 // ---------------------------------------------------------------------------
@@ -828,7 +797,11 @@ static HexWeightsFn g_hexWeights = nullptr;
 //      （pData 为 null 时 CreateVBAtHandle 不会设成 IMMUTABLE），
 //      再用 LockAndFillStaticVB(handle, 新数据) 填进去，替换 CellRenderData 的 handle；
 //   2) 或者在 hook 里直接把 pData 换成 nullptr 建 DEFAULT buffer，再自己填。
-constexpr uintptr_t kRvaCreateVB = 0x948C40;
+// DX12 侧 CreateVB 的 AOB 命中 2 处（不唯一），无法可靠定位 → DX12 填 0，
+// 该 hook 在 DX12 下不启用（顶点捕获缺失，相关功能降级）。DX11 用符号名。
+constexpr HookInfoExe kTargetCreateVB = {
+	HookName("Graphics::Renderer::CreateVB"),
+	HookRva(0) };
 
 typedef unsigned short(__fastcall* CreateVBFn)(
 	unsigned eType, unsigned format, unsigned nVertices, const void* pData,
@@ -1142,7 +1115,10 @@ unsigned short __fastcall Detour_CreateVB(
 //   每项 8 字节 { u32 triCount, u32 startIndex }，共 55 项
 // startIndex 是 IB 内的索引偏移，索引值是顶点下标。
 // 有了 (IB, 顶点) 就能把「某个 cell 用到的顶点」精确圈出来。
-constexpr uintptr_t kRvaCreateIB = 0x944f70;
+// 同 CreateVB：DX12 的 AOB 命中 2 处，DX12 下不启用。
+constexpr HookInfoExe kTargetCreateIB = {
+	HookName("Graphics::Renderer::CreateIB"),
+	HookRva(0) };
 
 typedef unsigned short(__fastcall* CreateIBFn)(
 	unsigned eType, unsigned eFormat, unsigned nIndices, const void* pData,
@@ -1445,7 +1421,9 @@ static void* GetTerrainSampler() {
 	return sp;
 }
 
-constexpr uintptr_t kRvaVertexWriter = 0xC39740;
+constexpr HookInfoExe kTargetVertexWriter = {
+	HookName("sub_140C39740"),
+	HookRva(0xC47DE0) };
 typedef unsigned __int64(__fastcall* VertexWriterFn)(void* a1, void* a2, void* a3);
 static VertexWriterFn g_origVertexWriter = nullptr;
 static const float* g_heightField = nullptr;
@@ -3883,7 +3861,10 @@ static __int64 __fastcall Detour_ElemBuild(__int64 self, __int64 a2, __int64 a3,
 //
 // 只读：原函数先跑完再抄结果；只取前 kHillsExecDumpMax 个块，其余直通。
 // ---------------------------------------------------------------------------
-constexpr uintptr_t kRvaHillsExec = 0xC2E2D0;
+// DX12 的 AOB 命中 0 处 → DX12 下不启用。
+constexpr HookInfoExe kTargetHillsExec = {
+	HookName("sub_140C2E2D0"),
+	HookRva(0) };
 typedef __int64(__fastcall* HillsExecFn)(void*, unsigned);
 static HillsExecFn g_origHillsExec = nullptr;
 static volatile long g_hillsExecSeq = 0;
@@ -4036,7 +4017,9 @@ static const char* const kBlobsPath =
 // BigDataRequest = 32B { +0 pFile, +8 pBigData, ... }
 // BigDataEntry   = 56B
 // PackageFile+0x10 -> const wchar_t* 路径
-constexpr uintptr_t kRvaLoadPersistent = 0x76DE20;
+constexpr HookInfoExe kTargetLoadPersistent = {
+	HookName("BLP::BigDataLoader::LoadPersistent"),
+	HookRva(0x76F3D0) };
 typedef void(__fastcall* LoadPersistentFn)(void*, void*, void*, unsigned long long);
 static LoadPersistentFn g_origLoadPersistent = nullptr;
 
@@ -4049,7 +4032,9 @@ static void __fastcall HookLoadPersistent(void* loader, void* pFile, void* reqs,
 // a2 里 +428 = 类型表 count，+432 = 类型表指针（400B/项）。
 // 目的：拿到"丘陵定义"的 HeightScale/BaseHeight/Dims 与 m_ahHeightData 原始 12 字节，
 //       与 SDK 的 2048² DDS 对照，确定官方到底用哪张图、哪一块。
-constexpr uintptr_t kRvaElemInit = 0xC33D60;
+constexpr HookInfoExe kTargetElemInit = {
+	HookName("Synthesis::Map::TerrainElementPass::Initialize"),
+	HookRva(0xC42370) };
 typedef __int64(__fastcall* ElemInitFn)(void*, void*, void*, void*, void*);
 static ElemInitFn g_origElemInit = nullptr;
 static volatile long g_elemInitDumps = 0;
@@ -4148,16 +4133,26 @@ static __int64 __fastcall HookElemInit(void* a1, void* a2, void* a3, void* a4, v
 //
 // 另 hook GenerateElementSetStructure（0x140C43E80）：ElementSetParams+16 = 864B 元素定义数组，
 //   每条 +0x48 = m_ahHeightData[3]，+752/+800/+832 = ET0/ET1/ET2 模板 —— 与上面的 blob 指针互相印证。
-constexpr uintptr_t kRvaFindElemByName   = 0x61ECE0;   // sub_14061E890
-constexpr uintptr_t kRvaSetupTerrainStyle = 0x624520;  // sub_1406240D0
-constexpr uintptr_t kRvaGenElemSet       = 0xC43E90;   // Synthesis::Structure::GenerateElementSetStructure
+constexpr HookInfoExe kTargetFindElemByName = {
+	HookName("sub_14061ECE0"),
+	HookRva(0x620850) };
+constexpr HookInfoExe kTargetSetupTerrainStyle = {
+	HookName("sub_140624520"),
+	HookRva(0x626090) };
+constexpr HookInfoExe kTargetGenElemSet = {
+	HookName("Synthesis::Structure::GenerateElementSetStructure"),
+	HookRva(0xC524A0) };SetStructure
 // "Standard Hills" pass（job 名 "HillsPassJob"，vtable 0xFFD508）：
 //   slot1 = Initialize 0xC324F0，slot4 = Build 0xC2A620。
 //   两个 RVA 均经 rva_to_symbol -dx11 核验（vtable_xrefs [0xFFD508:0x8] / [0xFFD508:0x20]），
 //   并与 IDA ida-21004 的 vtable 槽位逐字对照。函数无符号名（sub_），只作 RVA 兜底。
 //   注意：SetupMapPasses 起点 0x625E00 在 symdb 中 not found，不可用于 hook。
-constexpr uintptr_t kRvaElemBuild        = 0xC2C0A0;   // TerrainElementPass::Build（pass 已填充的捕获点）
-constexpr uintptr_t kRvaHillsInit        = 0xC33D60;   // TerrainElementPass::Initialize（符号 0x140c33d60）
+constexpr HookInfoExe kTargetElemBuild = {
+	HookName("Synthesis::Map::TerrainElementPass::Build"),
+	HookRva(0) };   // DX12 的 AOB 命中 0 处，DX12 下不启用
+constexpr HookInfoExe kTargetHillsInit = {
+	HookName("Synthesis::Map::TerrainElementPass::Initialize"),
+	HookRva(0xC42370) };   // 与 kTargetElemInit 同一函数（Initialize）
 
 typedef void* (__fastcall* FindElemByNameFn)(void*, void*, void*, const char*, int);
 static FindElemByNameFn g_origFindElemByName = nullptr;
@@ -4182,8 +4177,12 @@ static ElemSemantic g_elemSem[32];
 // 0x1407691F0 = BLP::LibraryAssetEntry::FindPackageEntry()
 // sub_14061E890 内部就是这两个调用；88B 槽位只是它的摘要，
 // 图集块位置/UV 都在 864B 里，所以这里复制它的一次查找把原文落盘。
-constexpr uintptr_t kRvaFindBLPEntryVS = 0x710670;
-constexpr uintptr_t kRvaFindPackageEntry = 0x769F00;
+constexpr HookInfoExe kTargetFindBLPEntryVS = {
+	HookName("AssetObjects::ValueSet::FindBLPEntry"),
+	HookRva(0x711FB0) };
+constexpr HookInfoExe kTargetFindPackageEntry = {
+	HookName("BLP::LibraryAssetEntry::FindPackageEntry"),
+	HookRva(0x76B5C0) };
 typedef void* (__fastcall* FindBLPEntryVSFn)(void*, const char*);
 typedef void* (__fastcall* FindPackageEntryFn)(void*);
 static FindBLPEntryVSFn g_findBLPEntryVS = nullptr;
@@ -4320,14 +4319,14 @@ void TerrainRebake_Init(HookAPI* api) {
 		g_exeBase = imageInfo.base;
 	}
 
-	void* gcrdTarget = ResolveExeFn(api, image, kRvaGetCellRenderData);
+	void* gcrdTarget = ResolveExeFn(api, kTargetGetCellRenderData, "GetCellRenderData");
 	void* gcrdOriginal = nullptr;
 	if (gcrdTarget && api->InstallHook(gcrdTarget,
 			reinterpret_cast<void*>(&Detour_GetCellRenderData), &gcrdOriginal)) {
 		g_origGetCellRenderData = reinterpret_cast<GetCellRenderDataFn>(gcrdOriginal);
 	}
 	// 拦 ProcessUpdates：用来把目标格塞进「这一帧要重画」的列表。
-	void* puTarget = ResolveExeFn(api, image, kRvaProcessUpdates);
+	void* puTarget = ResolveExeFn(api, kTargetProcessUpdates, "ProcessUpdates");
 	void* puOriginal = nullptr;
 	if (puTarget && api->InstallHook(puTarget,
 			reinterpret_cast<void*>(&Detour_ProcessUpdates), &puOriginal)) {
@@ -4335,9 +4334,9 @@ void TerrainRebake_Init(HookAPI* api) {
 	}
 	g_getCellRenderData = g_origGetCellRenderData;
 	g_rebakeCache = reinterpret_cast<RebakeCacheFn>(
-		ResolveExeFn(api, image, kRvaRebakeCache));
+		ResolveExeFn(api, kTargetRebakeCache, "RebakeCache"));
 	g_terrainBakeUpdate = reinterpret_cast<TerrainBakeUpdateFn>(
-		ResolveExeFn(api, image, kRvaTerrainBakeUpdate));
+		ResolveExeFn(api, kTargetTerrainBakeUpdate, "TerrainBakeUpdate"));
 	// -----------------------------------------------------------------------
 	// .data 全局：SymbolMatch 只索引 .pdata，.data 的旧 RVA 一律返回 0，
 	// 所以必须用 AOB 现算（三个槽的 AOB 都在旧新版上验证过唯一、解出同一目标）。
@@ -4367,8 +4366,11 @@ void TerrainRebake_Init(HookAPI* api) {
 	// 下面全部是 .text 里的函数，改走 ResolveByRva 由 Loader 做跨版本校正；
 	// 解析失败就是 nullptr，调用点自带空判断（fail-closed）。
 	// -----------------------------------------------------------------------
+	// 这几个是"取函数指针但不装 hook"的场景，且没有 DX12 变体差异需求
+	// （只在 DX11 路径用到 / 或两个变体 RVA 恰好一致），走 ResolveByRva 即可。
 	auto resolveFn = [api, image](uintptr_t rva) -> void* {
-		return ResolveExeFn(api, image, rva);
+		if (!api || image == kHookImageInvalid || !rva) return nullptr;
+		return api->ResolveByRva(image, rva);
 	};
 	// 注意：0x140951870 已被其他补丁登记（InstallHook 会返回
 	// "overlaps a registered patch"），所以这里不装 hook，直接取函数指针。
@@ -4407,7 +4409,7 @@ void TerrainRebake_Init(HookAPI* api) {
 	// 地形顶点只在创建那一刻存在（之后 IMMUTABLE 且无 CPU 镜像），在这里抓副本。
 	// 抓 1 单位分辨率 float 高度场（只读缓存，纯转发）
 	{
-		void* vwTarget = ResolveExeFn(api, image, kRvaVertexWriter);
+		void* vwTarget = ResolveExeFn(api, kTargetVertexWriter, "VertexWriter");
 		void* vwOriginal = nullptr;
 		if (vwTarget && api->InstallHook(vwTarget,
 				reinterpret_cast<void*>(&Detour_VertexWriter), &vwOriginal)) {
@@ -4419,7 +4421,7 @@ void TerrainRebake_Init(HookAPI* api) {
 			api->Log("%s", "[TerrainRebake] VertexWriter hook FAILED (overlap?)");
 		}
 	}
-	void* lpTarget = ResolveExeFn(api, image, kRvaLoadPersistent);
+	void* lpTarget = ResolveExeFn(api, kTargetLoadPersistent, "LoadPersistent");
 	if (lpTarget) {
 		void* lpOriginal = nullptr;
 		if (api->InstallHook(lpTarget, reinterpret_cast<void*>(&HookLoadPersistent), &lpOriginal)) {
@@ -4427,7 +4429,7 @@ void TerrainRebake_Init(HookAPI* api) {
 			api->Log("[TerrainRebake] LoadPersistent hooked at %p", lpTarget);
 		}
 	}
-	void* eiTarget = ResolveExeFn(api, image, kRvaElemInit);
+	void* eiTarget = ResolveExeFn(api, kTargetElemInit, "ElemInit");
 	if (eiTarget) {
 		void* eiOriginal = nullptr;
 		if (api->InstallHook(eiTarget, reinterpret_cast<void*>(&HookElemInit), &eiOriginal)) {
@@ -4438,10 +4440,10 @@ void TerrainRebake_Init(HookAPI* api) {
 	// artdef 语义链路：TerrainStyle 解析 → 元素 88B 槽位；元素集生成 → 864B 定义
 	{
 		g_findBLPEntryVS = reinterpret_cast<FindBLPEntryVSFn>(
-			ResolveExeFn(api, image, kRvaFindBLPEntryVS));
+			ResolveExeFn(api, kTargetFindBLPEntryVS, "FindBLPEntry"));
 		g_findPackageEntry = reinterpret_cast<FindPackageEntryFn>(
-			ResolveExeFn(api, image, kRvaFindPackageEntry));
-		void* feTarget = ResolveExeFn(api, image, kRvaFindElemByName);
+			ResolveExeFn(api, kTargetFindPackageEntry, "FindPackageEntry"));
+		void* feTarget = ResolveExeFn(api, kTargetFindElemByName, "FindElemByName");
 		if (feTarget) {
 			void* feOriginal = nullptr;
 			if (api->InstallHook(feTarget, reinterpret_cast<void*>(&Detour_FindElemByName), &feOriginal)) {
@@ -4449,7 +4451,7 @@ void TerrainRebake_Init(HookAPI* api) {
 				api->Log("[TerrainRebake] FindElemByName hooked at %p", feTarget);
 			}
 		}
-		void* tsTarget = ResolveExeFn(api, image, kRvaSetupTerrainStyle);
+		void* tsTarget = ResolveExeFn(api, kTargetSetupTerrainStyle, "SetupTerrainStyle");
 		if (tsTarget) {
 			void* tsOriginal = nullptr;
 			if (api->InstallHook(tsTarget, reinterpret_cast<void*>(&Detour_SetupTerrainStyle), &tsOriginal)) {
@@ -4457,7 +4459,7 @@ void TerrainRebake_Init(HookAPI* api) {
 				api->Log("[TerrainRebake] SetupTerrainStyle hooked at %p", tsTarget);
 			}
 		}
-		void* gesTarget = ResolveExeFn(api, image, kRvaGenElemSet);
+		void* gesTarget = ResolveExeFn(api, kTargetGenElemSet, "GenElemSet");
 		if (gesTarget) {
 			void* gesOriginal = nullptr;
 			if (api->InstallHook(gesTarget, reinterpret_cast<void*>(&Detour_GenElemSet), &gesOriginal)) {
@@ -4466,7 +4468,7 @@ void TerrainRebake_Init(HookAPI* api) {
 			}
 		}
 		// TerrainElementPass::Build：此时 pass 已填充，是唯一可靠的捕获点
-		void* ebTarget = ResolveExeFn(api, image, kRvaElemBuild);
+		void* ebTarget = ResolveExeFn(api, kTargetElemBuild, "ElemBuild");
 		if (ebTarget) {
 			void* ebOriginal = nullptr;
 			if (api->InstallHook(ebTarget, reinterpret_cast<void*>(&Detour_ElemBuild), &ebOriginal)) {
@@ -4474,7 +4476,7 @@ void TerrainRebake_Init(HookAPI* api) {
 				api->Log("[TerrainRebake] ElemBuild hooked at %p", ebTarget);
 			}
 		}		// "Standard Hills" pass Initialize：只存 pass 指针，改地形时一次性抓类型块/ET
-		void* hiTarget = ResolveExeFn(api, image, kRvaHillsInit);
+		void* hiTarget = ResolveExeFn(api, kTargetHillsInit, "HillsInit");
 		if (hiTarget) {
 			void* hiOriginal = nullptr;
 			if (api->InstallHook(hiTarget, reinterpret_cast<void*>(&Detour_HillsInit), &hiOriginal)) {
@@ -4483,7 +4485,7 @@ void TerrainRebake_Init(HookAPI* api) {
 			}
 		}
 		// Hills Execute（0xC2E2D0）：建图期取证，只读。交接文档写的 0xC2E430 是函数内偏移。
-		void* heTarget = ResolveExeFn(api, image, kRvaHillsExec);
+		void* heTarget = ResolveExeFn(api, kTargetHillsExec, "HillsExec");
 		if (heTarget) {
 			void* heOriginal = nullptr;
 			if (api->InstallHook(heTarget, reinterpret_cast<void*>(&Detour_HillsExec), &heOriginal)) {
@@ -4497,13 +4499,13 @@ void TerrainRebake_Init(HookAPI* api) {
 				static_cast<unsigned>(kRvaHillsExec));
 		}
 	}
-	void* cvbTarget = ResolveExeFn(api, image, kRvaCreateVB);
+	void* cvbTarget = ResolveExeFn(api, kTargetCreateVB, "CreateVB");
 	void* cvbOriginal = nullptr;
 	if (cvbTarget && api->InstallHook(cvbTarget,
 			reinterpret_cast<void*>(&Detour_CreateVB), &cvbOriginal)) {
 		g_origCreateVB = reinterpret_cast<CreateVBFn>(cvbOriginal);
 	}
-	void* cibTarget = ResolveExeFn(api, image, kRvaCreateIB);
+	void* cibTarget = ResolveExeFn(api, kTargetCreateIB, "CreateIB");
 	void* cibOriginal = nullptr;
 	if (cibTarget && api->InstallHook(cibTarget,
 			reinterpret_cast<void*>(&Detour_CreateIB), &cibOriginal)) {
